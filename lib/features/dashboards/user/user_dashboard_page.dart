@@ -1539,7 +1539,7 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
       return;
     }
 
-    context.go(reportRoute(inspId));
+    context.go('${reportRoute(inspId)}?requestId=${Uri.encodeQueryComponent(r.id)}');
   }
 
   @override

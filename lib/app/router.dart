@@ -327,8 +327,19 @@ GoRouter buildRouter() {
         path: '/dashboard/user/inspections/:inspectionId/report',
         builder: (context, state) {
           final inspectionId = state.pathParameters['inspectionId']!;
-          return InspectionReportPage(inspectionId: inspectionId);
+          return InspectionReportPage(
+            inspectionId: inspectionId,
+            requestId: state.uri.queryParameters['requestId'],
+          );
         },
+      ),
+
+      GoRoute(
+        path: '/dashboard/inspector/inspections/:inspectionId/report',
+        builder: (context, state) => InspectionReportPage(
+          inspectionId: state.pathParameters['inspectionId']!,
+          requestId: state.uri.queryParameters['requestId'],
+        ),
       ),
 
       GoRoute(
@@ -382,6 +393,7 @@ GoRouter buildRouter() {
           final isForApproval = state.uri.queryParameters['review'] == '1';
           return InspectionReportPage(
             inspectionId: id,
+            requestId: state.uri.queryParameters['requestId'],
             isAdminContext: !printMode,
             printMode: printMode,
             isForApproval: isForApproval && !printMode,

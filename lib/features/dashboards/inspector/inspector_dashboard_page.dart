@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../shared/app_shell.dart';
+import '../../shared/utils/request_status.dart';
 import '../../shared/widgets/pagination_bar.dart';
+import '../../shared/widgets/status_tabs.dart';
 import '../../shared/utils/responsive.dart';
 import '../../../services/service_locator.dart';
 
@@ -15,11 +17,12 @@ class InspectorDashboardPage extends StatefulWidget {
 
 class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
   final _scrollCtrl = ScrollController();
+  final _searchCtrl = TextEditingController();
 
   List<Map<String, dynamic>> _jobs = [];
+  String? _tab; // status shown, null = All
+  DateTimeRange? _dateRange;
   int _page = 1;
-  int _totalPages = 1;
-  int _totalItems = 0;
   static const int _pageSize = 20;
   bool _loading = true;
   String? _error;
@@ -27,28 +30,24 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
   @override
   void initState() {
     super.initState();
-    _loadPage(1);
+    _refresh();
   }
 
   @override
   void dispose() {
+    _searchCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _loadPage(int page) async {
+  Future<void> _refresh() async {
     setState(() { _loading = true; _error = null; });
     try {
-      final result = await inspectionRequestsService.listInspectorAssignedPaged(
-        page: page,
-        limit: _pageSize,
-      );
+      final jobs = await inspectionRequestsService.listAllInspectorAssigned();
       if (!mounted) return;
       setState(() {
-        _jobs = result.requests;
-        _page = page;
-        _totalPages = result.totalPages;
-        _totalItems = result.total;
+        _jobs = jobs;
+        _page = 1;
         _loading = false;
       });
     } catch (e) {
@@ -57,13 +56,119 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
     }
   }
 
-  Future<void> _refresh() => _loadPage(1);
-
   void _goToPage(int p) {
     if (_scrollCtrl.hasClients) {
       _scrollCtrl.animateTo(0, duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
     }
-    _loadPage(p);
+    setState(() => _page = p);
+  }
+
+  /// Status the job is filed under. The request can already read "completed"
+  /// while its inspection still awaits (or failed) admin approval.
+  String _tabOf(Map<String, dynamic> r) {
+    if (_isRejected(r)) return 'in_progress';
+    final summary = r['inspectionSummary'];
+    final inspection = _s(r['inspectionStatus'] ?? (summary is Map ? summary['status'] : null));
+    if (_inspectionIdOf(r) != null && normalizeRequestStatus(inspection) == 'pending_admin_approval') {
+      return 'pending_admin_approval';
+    }
+    return normalizeRequestStatus(_s(r['status']));
+  }
+
+  /// Day the inspection was done, or the request's creation day before that.
+  DateTime? _reportDateOf(Map<String, dynamic> r) {
+    final raw = [r['inspectionEndTime'], r['inspectionDate'], r['createdAt']]
+        .map(_s)
+        .firstWhere((x) => x.isNotEmpty, orElse: () => '');
+    return DateTime.tryParse(raw)?.toLocal();
+  }
+
+  bool _matchesSearch(Map<String, dynamic> r) {
+    final range = _dateRange;
+    if (range != null) {
+      final d = _reportDateOf(r);
+      if (d == null) return false;
+      final day = DateTime(d.year, d.month, d.day);
+      if (day.isBefore(range.start) || day.isAfter(range.end)) return false;
+    }
+    final q = _searchCtrl.text.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    if (matchesReportNumber(q, requestId: _requestNoOf(r), inspectionId: _inspectionIdOf(r))) return true;
+    return '${_carOf(r)} ${_customerOf(r)} ${_cityOf(r)}'.toLowerCase().contains(q);
+  }
+
+  Future<void> _pickDateRange() async {
+    final now = DateTime.now();
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(now.year, now.month, now.day),
+      initialDateRange: _dateRange,
+      helpText: 'Report date range',
+      builder: (context, child) => Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480, maxHeight: 640),
+          child: child,
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _dateRange = picked;
+      _page = 1;
+    });
+  }
+
+  Widget _searchBar() {
+    String fmt(DateTime d) =>
+        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    final range = _dateRange;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextField(
+          controller: _searchCtrl,
+          onChanged: (_) => setState(() => _page = 1),
+          decoration: InputDecoration(
+            prefixIcon: const Icon(Icons.search),
+            hintText: 'Search by report number / car / customer / city...',
+            filled: true,
+            fillColor: Colors.white,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            suffixIcon: _searchCtrl.text.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: 'Clear search',
+                    icon: const Icon(Icons.clear),
+                    onPressed: () => setState(() {
+                      _searchCtrl.clear();
+                      _page = 1;
+                    }),
+                  ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed: _pickDateRange,
+              icon: const Icon(Icons.date_range_outlined, size: 18),
+              label: Text(range == null ? 'Report date range' : '${fmt(range.start)} to ${fmt(range.end)}'),
+            ),
+            if (range != null)
+              TextButton(
+                onPressed: () => setState(() {
+                  _dateRange = null;
+                  _page = 1;
+                }),
+                child: const Text('Clear dates'),
+              ),
+          ],
+        ),
+      ],
+    );
   }
 
   String _s(dynamic v) => (v ?? '').toString();
@@ -225,10 +330,18 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
     context.push('/dashboard/inspector/requests/$id');
   }
 
+  void _openReport(Map<String, dynamic> r) {
+    final requestId = Uri.encodeQueryComponent(_idOf(r));
+    context.go('/dashboard/inspector/inspections/${_inspectionIdOf(r)}/report?requestId=$requestId');
+  }
+
   Widget _buildJobCard(Map<String, dynamic> r, bool isMobile, bool isTablet, bool isVeryNarrow) {
     final status = _statusOf(r);
     final isCompleted = _isCompletedStatus(status);
+    final canViewReport = _tabOf(r) == 'completed' && _inspectionIdOf(r) != null;
     final rejected = _isRejected(r);
+    // Label matches the tab while a finished job still awaits approval.
+    final chipStatus = _tabOf(r) == 'pending_admin_approval' ? 'pending_admin_approval' : status;
     final title = _titleOf(r);
     final addr = _formatAddress(r['address']);
     final preferred = _formatPreferred(r);
@@ -257,12 +370,12 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
     final statusChip = Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
-        color: rejected ? Colors.red.withOpacity(0.15) : _statusBg(status),
-        border: Border.all(color: rejected ? Colors.red.withOpacity(0.45) : _statusBorder(status)),
+        color: rejected ? Colors.red.withOpacity(0.15) : _statusBg(chipStatus),
+        border: Border.all(color: rejected ? Colors.red.withOpacity(0.45) : _statusBorder(chipStatus)),
         borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
-        rejected ? 'Rejected' : status,
+        rejected ? 'Rejected' : chipStatus,
         style: TextStyle(
           fontWeight: FontWeight.w800,
           color: rejected ? Colors.red.shade800 : null,
@@ -273,8 +386,12 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
     // A rejected inspection must still be openable (to redo it) even though
     // the underlying request status may already read "completed".
     final openBtn = FilledButton.tonal(
-      onPressed: (isCompleted && !rejected) ? null : () => _openRequest(r),
-      child: const Text('Open'),
+      onPressed: canViewReport
+          ? () => _openReport(r)
+          : (isCompleted && !rejected)
+              ? null
+              : () => _openRequest(r),
+      child: Text(canViewReport ? 'View Report' : 'Open'),
     );
 
     return Padding(
@@ -386,6 +503,15 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
     // need the extra-compact button treatment) — kept as a raw check.
     final isVeryNarrow = MediaQuery.sizeOf(context).width < 380;
 
+    final counts = countByStatus(_jobs.map(_tabOf));
+    // The selected status may have no jobs left after a refresh → show All.
+    final tab = counts.containsKey(_tab) ? _tab : null;
+    final filtered =
+        _jobs.where((r) => (tab == null || _tabOf(r) == tab) && _matchesSearch(r)).toList();
+    final totalPages = (filtered.length / _pageSize).ceil().clamp(1, 999999);
+    final page = _page.clamp(1, totalPages);
+    final visible = filtered.skip((page - 1) * _pageSize).take(_pageSize);
+
     return AppShell(
       title: 'Inspector Dashboard',
       child: Center(
@@ -410,8 +536,8 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
                           style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w900),
                         ),
                       ),
-                      if (_totalItems > 0)
-                        Text('$_totalItems total', style: const TextStyle(color: Colors.black54)),
+                      if (_jobs.isNotEmpty)
+                        Text('${_jobs.length} total', style: const TextStyle(color: Colors.black54)),
                       const SizedBox(width: 8),
                       IconButton(
                         tooltip: 'Refresh',
@@ -421,6 +547,20 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
                     ],
                   ),
                   const SizedBox(height: 12),
+
+                  if (_jobs.isNotEmpty) ...[
+                    _searchBar(),
+                    const SizedBox(height: 12),
+                    StatusTabs(
+                      counts: counts,
+                      selected: tab,
+                      onSelected: (s) => setState(() {
+                        _tab = s;
+                        _page = 1;
+                      }),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
 
                   if (_error != null) ...[
                     Card(
@@ -435,24 +575,24 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
                         ),
                       ),
                     ),
-                  ] else if (!_loading && _jobs.isEmpty) ...[
-                    const Card(
+                  ] else if (!_loading && filtered.isEmpty) ...[
+                    Card(
                       child: Padding(
-                        padding: EdgeInsets.all(14),
-                        child: Text('No assigned jobs found.'),
+                        padding: const EdgeInsets.all(14),
+                        child: Text(_jobs.isEmpty ? 'No assigned jobs found.' : 'No jobs match your search.'),
                       ),
                     ),
                   ] else ...[
-                    ..._jobs.map((r) => _buildJobCard(r, isMobile, isTablet, isVeryNarrow)),
-                    if (_totalPages > 1) ...[
+                    ...visible.map((r) => _buildJobCard(r, isMobile, isTablet, isVeryNarrow)),
+                    if (totalPages > 1) ...[
                       const SizedBox(height: 8),
                       PaginationBar(
-                        currentPage: _page,
-                        totalPages: _totalPages,
-                        totalItems: _totalItems,
+                        currentPage: page,
+                        totalPages: totalPages,
+                        totalItems: filtered.length,
                         pageSize: _pageSize,
-                        onPrev: _page > 1 ? () => _goToPage(_page - 1) : null,
-                        onNext: _page < _totalPages ? () => _goToPage(_page + 1) : null,
+                        onPrev: page > 1 ? () => _goToPage(page - 1) : null,
+                        onNext: page < totalPages ? () => _goToPage(page + 1) : null,
                       ),
                     ],
                   ],

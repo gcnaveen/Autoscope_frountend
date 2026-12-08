@@ -4,6 +4,8 @@ import 'dart:html' as html;
 
 import 'dart:async';
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui_web' as ui;
 
@@ -73,9 +75,32 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
 
   Uint8List? _captured; // frozen preview bytes
 
+  // The photo under review came from the phone's own camera app.
+  bool _fromPhoneCamera = false;
+
   double _zoom = 1.0;
   double _pinchStartZoom = 1.0;
-  static const double _kMinZoom = 1.0;
+  static const double _kWide = 0.5; // the "0.5×" zoom-out chip
+
+  // Zooming out past 1× needs the phone's wide lens. Browsers expose it either
+  // as a hardware zoom below 1 or as a separate "ultra wide" camera (iPhone);
+  // the 0.5× chip is hidden when neither is available.
+  double _hwMinZoom = 1.0;
+  String? _ultraWideId;
+  bool _switchingLens = false;
+
+  // The normal (1×) camera; null = whatever the browser opens by default.
+  String? _mainId;
+  // Cameras that may be the wide one. With several, the switch button changes
+  // which of them 0.5× uses.
+  List<String> _wideIds = const [];
+  bool get _canSwitchLens => _wideIds.length > (_ultraWideId == null ? 0 : 1);
+
+  double get _minZoom => _hwMinZoom < 1.0 ? math.max(_kWide, _hwMinZoom) : 1.0;
+  bool get _canZoomOut => _minZoom < 1.0 || _ultraWideId != null;
+
+  /// Digital crop factor — zooming out is done by the lens, never by cropping.
+  double get _cropZoom => math.max(1.0, _zoom);
   static const double _kMaxZoom = 4.0;
 
   bool _flash = false; // shutter flash overlay
@@ -131,14 +156,7 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
 
       _video = video;
 
-      final stream = await devices.getUserMedia({
-        'video': {
-          'facingMode': {'ideal': 'environment'},
-          'width': {'ideal': 1920},
-          'height': {'ideal': 1080},
-        },
-        'audio': false,
-      });
+      final stream = await devices.getUserMedia(_constraints());
 
       _stream = stream;
       video.srcObject = stream;
@@ -154,10 +172,260 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
 
       if (!mounted) return;
       setState(() => _ready = true);
+      await _detectZoomOut(devices);
     } catch (e) {
       await _stopStream();
       if (!mounted) return;
       setState(() => _error = _friendlyError('$e'));
+    }
+  }
+
+  /// 4:3 like the saved photo, so less of the camera's view is cropped away.
+  Map<String, dynamic> _constraints({String? deviceId}) => {
+        'video': {
+          if (deviceId != null) 'deviceId': {'exact': deviceId} else 'facingMode': {'ideal': 'environment'},
+          'width': {'ideal': 1920},
+          'height': {'ideal': 1440},
+          // Chrome may only report hardware zoom when asked. Not on iPhone, where
+          // Safari would read this as a zoom level.
+          if (html.window.navigator.userAgent.contains('Android')) 'zoom': true,
+        },
+        'audio': false,
+      };
+
+  /// Finds out whether this phone can zoom out. Best effort: any failure just
+  /// leaves the 0.5× chip hidden.
+  Future<void> _detectZoomOut(html.MediaDevices devices) async {
+    try {
+      _readHardwareZoom();
+
+      // Android names cameras "camera2 0, facing back": the lowest number is
+      // the normal camera and the next one is usually the wide one.
+      final android = <int, String>{};
+      final unknown = <String>[];
+      String? ultraWide;
+      for (final d in await devices.enumerateDevices()) {
+        if (d is! html.MediaDeviceInfo || d.kind != 'videoinput') continue;
+        final label = (d.label ?? '').toLowerCase();
+        final id = d.deviceId ?? '';
+        if (id.isEmpty || label.contains('front')) continue;
+        final number = RegExp(r'(\d+), facing back').firstMatch(label)?.group(1);
+        if (label.contains('ultra wide')) {
+          ultraWide = id;
+        } else if (number != null) {
+          android[int.parse(number)] = id;
+        } else {
+          unknown.add(id);
+        }
+      }
+      if (!mounted) return;
+      final opened = _stream?.getVideoTracks().first.getSettings()['deviceId']?.toString();
+
+      if (android.isNotEmpty) {
+        final ids = [for (final n in android.keys.toList()..sort()) android[n]!];
+        _mainId = ids.first;
+        if (opened != _mainId) {
+          // The browser opened another rear camera: 1× must be the normal one.
+          setState(() => _switchingLens = true);
+          try {
+            await _openLens(_mainId);
+          } catch (_) {
+            _mainId = null;
+            await _openLens(null);
+          }
+          _readHardwareZoom();
+        }
+        if (_hwMinZoom >= 1.0 && _mainId != null) {
+          _wideIds = ids.skip(1).toList();
+          if (_wideIds.isNotEmpty) _ultraWideId = _wideIds.first;
+        }
+      } else if (_hwMinZoom >= 1.0) {
+        _ultraWideId = ultraWide;
+        if (ultraWide == null) _wideIds = unknown.where((id) => id != opened).toList();
+      }
+
+      // Don't assume the lens starts at 1×.
+      if (_hwMinZoom < 1.0) _applyHardwareZoom(1.0);
+    } catch (_) {}
+    if (mounted) setState(() => _switchingLens = false);
+  }
+
+  void _readHardwareZoom() {
+    _hwMinZoom = 1.0;
+    try {
+      final track = _stream!.getVideoTracks().first as JSObject;
+      final caps = track.callMethod<JSObject?>('getCapabilities'.toJS);
+      final zoom = caps?.getProperty<JSAny?>('zoom'.toJS);
+      if (zoom != null && zoom.isA<JSObject>()) {
+        final min = (zoom as JSObject).getProperty<JSNumber?>('min'.toJS)?.toDartDouble;
+        if (min != null && min > 0 && min < 1) _hwMinZoom = min;
+      }
+    } catch (_) {}
+  }
+
+  void _applyHardwareZoom(double zoom) {
+    try {
+      final constraints = {
+        'advanced': [
+          {'zoom': zoom},
+        ],
+      }.jsify();
+      (_stream!.getVideoTracks().first as JSObject)
+          .callMethod<JSPromise<JSAny?>>('applyConstraints'.toJS, constraints)
+          .toDart
+          .ignore();
+    } catch (_) {}
+  }
+
+  /// Swaps the preview to another camera. Phones allow only one at a time, so
+  /// the current one is released first.
+  Future<void> _openLens(String? deviceId) async {
+    for (final t in _stream?.getTracks() ?? const <html.MediaStreamTrack>[]) {
+      t.stop();
+    }
+    final stream = await html.window.navigator.mediaDevices!.getUserMedia(_constraints(deviceId: deviceId ?? _mainId));
+    if (!mounted) {
+      for (final t in stream.getTracks()) {
+        t.stop();
+      }
+      return;
+    }
+    _stream = stream;
+    _video!.srcObject = stream;
+    await _video!.play();
+  }
+
+  /// Tries the next possible wide camera as 0.5×.
+  Future<void> _nextLens() async {
+    if (_busy || _switchingLens || _wideIds.isEmpty) return;
+    // At 1× the first tap shows the current wide camera; after that, the next.
+    final i = _ultraWideId == null ? -1 : _wideIds.indexOf(_ultraWideId!);
+    final next = _zoom >= 1.0 && i >= 0 ? _wideIds[i] : _wideIds[(i + 1) % _wideIds.length];
+
+    setState(() => _switchingLens = true);
+    try {
+      await _openLens(next);
+      _ultraWideId = next;
+      _applyZoom(_kWide);
+    } catch (_) {
+      // That camera can't be opened: forget it and go back to 1×.
+      _wideIds = _wideIds.where((id) => id != next).toList();
+      _ultraWideId = _wideIds.isEmpty ? null : _wideIds.first;
+      try {
+        await _openLens(null);
+        _applyZoom(1.0);
+      } catch (e) {
+        if (mounted) setState(() => _error = _friendlyError('$e'));
+      }
+    } finally {
+      if (mounted) setState(() => _switchingLens = false);
+    }
+  }
+
+  Future<void> _selectZoom(double z) async {
+    if (_busy || _switchingLens) return;
+    final usesLens = _minZoom >= 1.0 && _ultraWideId != null;
+    final wasWide = _zoom < 1.0;
+    final wantsWide = z < 1.0;
+    if (!usesLens || wasWide == wantsWide) {
+      if (!usesLens || !wantsWide) _setZoom(z);
+      return;
+    }
+
+    setState(() => _switchingLens = true);
+    try {
+      await _openLens(wantsWide ? _ultraWideId : null);
+      _applyZoom(z);
+    } catch (_) {
+      // Wide camera unavailable: go back to the normal one and hide the chip.
+      _wideIds = _wideIds.where((id) => id != _ultraWideId).toList();
+      _ultraWideId = null;
+      try {
+        await _openLens(null);
+        _applyZoom(1.0);
+      } catch (e) {
+        if (mounted) setState(() => _error = _friendlyError('$e'));
+      }
+    } finally {
+      if (mounted) setState(() => _switchingLens = false);
+    }
+  }
+
+  /// Takes the photo with the phone's own camera app, which has every lens (some
+  /// phones don't share the wide one with browsers). The whole photo is kept.
+  void _openPhoneCamera() {
+    if (_busy || _switchingLens || !_ready) return;
+
+    final input = html.FileUploadInputElement()
+      ..accept = 'image/*'
+      ..setAttribute('capture', 'environment')
+      ..style.display = 'none';
+    html.document.body!.append(input); // iPhone needs it in the page
+
+    input.onChange.first.then((_) async {
+      input.remove();
+      final file = (input.files?.isEmpty ?? true) ? null : input.files!.first;
+      if (!mounted) return;
+      if (file == null) return _resumeLiveCamera();
+      setState(() {
+        _busy = true;
+        _error = null;
+      });
+      try {
+        final bytes = await _photoFileToJpeg(file);
+        if (!mounted) return;
+        setState(() {
+          _captured = bytes;
+          _fromPhoneCamera = true;
+          _switchingLens = false;
+        });
+      } catch (_) {
+        if (!mounted) return;
+        setState(() => _error = 'Could not read that photo. Please try again.');
+        await _resumeLiveCamera();
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+    });
+    input.on['cancel'].first.then((_) {
+      input.remove();
+      if (mounted) _resumeLiveCamera();
+    });
+
+    input.click(); // must run directly inside the tap
+    // Release the camera so the camera app can use it.
+    for (final t in _stream?.getTracks() ?? const <html.MediaStreamTrack>[]) {
+      t.stop();
+    }
+    setState(() => _switchingLens = true); // blocks the shutter meanwhile
+  }
+
+  Future<void> _resumeLiveCamera() async {
+    setState(() => _switchingLens = true);
+    try {
+      await _openLens(null);
+      _applyZoom(1.0);
+      if (_hwMinZoom < 1.0) _applyHardwareZoom(1.0);
+    } catch (e) {
+      if (mounted) setState(() => _error = _friendlyError('$e'));
+    } finally {
+      if (mounted) setState(() => _switchingLens = false);
+    }
+  }
+
+  /// Shrinks a camera-app photo to upload size without cropping it.
+  Future<Uint8List> _photoFileToJpeg(html.File file) async {
+    final url = html.Url.createObjectUrlFromBlob(file);
+    try {
+      final img = html.ImageElement(src: url);
+      await img.decode();
+      final w = img.naturalWidth, h = img.naturalHeight;
+      final scale = math.min(1.0, 1920 / math.max(w, h));
+      final canvas = html.CanvasElement(width: (w * scale).round(), height: (h * scale).round());
+      canvas.context2D.drawImageScaled(img, 0, 0, canvas.width!, canvas.height!);
+      return await _blobToBytes(await _canvasToBlob(canvas, 'image/jpeg', 0.92));
+    } finally {
+      html.Url.revokeObjectUrl(url);
     }
   }
 
@@ -238,11 +506,11 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
     double cropW, cropH;
     if (vw / vh >= kAspect) {
       // Video wider than 4:3 — constrain by height, trim sides
-      cropH = vh / _zoom;
+      cropH = vh / _cropZoom;
       cropW = cropH * kAspect;
     } else {
       // Video taller than 4:3 — constrain by width, trim top/bottom
-      cropW = vw / _zoom;
+      cropW = vw / _cropZoom;
       cropH = cropW / kAspect;
     }
 
@@ -286,7 +554,7 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
   }
 
   Future<void> _onCapturePressed() async {
-    if (_busy || !_ready || _video == null) return;
+    if (_busy || _switchingLens || !_ready || _video == null) return;
 
     // Instant shutter feedback (like a native camera): freeze the frame,
     // flash, and a short vibration (Android) — all before the JPEG encode,
@@ -326,7 +594,12 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
 
   Future<void> _retake() async {
     if (_busy) return;
-    setState(() => _captured = null);
+    final reopen = _fromPhoneCamera;
+    setState(() {
+      _captured = null;
+      _fromPhoneCamera = false;
+    });
+    if (reopen) return _resumeLiveCamera();
     try {
       // Resume live preview
       // ignore: discarded_futures
@@ -365,10 +638,20 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
   }
 
   void _setZoom(double z) {
-    z = z.clamp(_kMinZoom, _kMaxZoom).toDouble();
+    // On the separate wide camera, pinching doesn't zoom (use the chips).
+    if (_switchingLens || (_zoom < 1.0 && _minZoom >= 1.0)) return;
+    _applyZoom(z.clamp(_minZoom, _kMaxZoom).toDouble());
+  }
+
+  void _applyZoom(double z) {
+    if (!mounted) return;
+    final oldLens = math.min(1.0, _zoom);
+    final newLens = math.min(1.0, z);
     setState(() => _zoom = z);
-    _video?.style.transform = 'scale($z)';
+    _video?.style.transform = 'scale($_cropZoom)';
     _video?.style.transformOrigin = 'center';
+
+    if (_hwMinZoom < 1.0 && newLens != oldLens) _applyHardwareZoom(newLens);
   }
 
   Future<void> _close() async {
@@ -419,7 +702,14 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
               ],
 
               if (_captured != null)
-                Image.memory(_captured!, fit: BoxFit.cover, gaplessPlayback: true),
+                ColoredBox(
+                  color: Colors.black,
+                  child: Image.memory(
+                    _captured!,
+                    fit: _fromPhoneCamera ? BoxFit.contain : BoxFit.cover,
+                    gaplessPlayback: true,
+                  ),
+                ),
 
               // Shutter flash.
               IgnorePointer(
@@ -439,14 +729,15 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
   Widget _zoomChips() {
     // The preset nearest the current zoom is highlighted; while pinching
     // between presets it shows the live value (like native "1.4×").
-    final nearest = _zoom < 1.5 ? 1.0 : (_zoom < 3.0 ? 2.0 : 4.0);
+    final wide = _minZoom < 1.0 ? _minZoom : _kWide;
+    final nearest = _zoom < 0.9 ? wide : (_zoom < 1.5 ? 1.0 : (_zoom < 3.0 ? 2.0 : 4.0));
 
     Widget chip(double z) {
       final active = nearest == z;
       final exact = (_zoom - z).abs() < 0.05;
-      final label = (active && !exact) ? '${_zoom.toStringAsFixed(1)}×' : '${z.toStringAsFixed(0)}×';
+      final label = (active && !exact) ? '${_zoom.toStringAsFixed(1)}×' : '${z.toStringAsFixed(z < 1 ? 1 : 0)}×';
       return GestureDetector(
-        onTap: () => _setZoom(z),
+        onTap: () => _selectZoom(z),
         child: Container(
           margin: const EdgeInsets.symmetric(horizontal: 4),
           width: 44,
@@ -470,7 +761,19 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
 
     return Row(
       mainAxisSize: MainAxisSize.min,
-      children: [chip(1), chip(2), chip(4)],
+      children: [
+        if (_canZoomOut) chip(wide),
+        chip(1),
+        chip(2),
+        chip(4),
+        if (_canSwitchLens)
+          IconButton(
+            tooltip: 'Switch lens',
+            onPressed: _switchingLens ? null : _nextLens,
+            style: IconButton.styleFrom(backgroundColor: Colors.white.withValues(alpha: 0.12)),
+            icon: const Icon(Icons.cameraswitch_outlined, color: Colors.white),
+          ),
+      ],
     );
   }
 
@@ -559,6 +862,15 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
           'Camera',
           style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
         ),
+        const Spacer(),
+        // Phones and tablets only.
+        if (_ready && !isReview && html.window.matchMedia('(pointer: coarse)').matches)
+          TextButton.icon(
+            onPressed: _busy || _switchingLens ? null : _openPhoneCamera,
+            style: TextButton.styleFrom(foregroundColor: Colors.white),
+            icon: const Icon(Icons.photo_camera_outlined, size: 18),
+            label: const Text('Phone camera'),
+          ),
       ],
     );
 

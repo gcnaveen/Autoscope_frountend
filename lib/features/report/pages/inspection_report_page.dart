@@ -4,13 +4,14 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'dart:html' as html;
 import 'dart:ui_web' as ui;
 import 'dart:typed_data';
-import 'dart:convert' show base64Encode;
+import 'dart:convert' show base64Encode, htmlEscape;
 import 'dart:async';
 
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show rootBundle, Clipboard, ClipboardData;
+import 'package:http/http.dart' as http;
 
 import '../../shared/app_shell.dart';
 import '../../../services/service_locator.dart';
@@ -20,8 +21,16 @@ import '../../shared/widgets/web_camera_capture_web.dart';
 
 const String kCarTopDamageAsset = 'assets/images/car_views/top.jpg';
 
+const TextStyle _kSectionHeading =
+    TextStyle(fontFamily: 'ReportHeading', fontSize: 18, fontWeight: FontWeight.w700);
+
 class InspectionReportPage extends StatefulWidget {
   final String inspectionId;
+
+  /// The request this report belongs to, passed by the dashboards to look up
+  /// the client's details. Shared links have no login for that, so they rely on
+  /// the report's own `client` field instead.
+  final String? requestId;
   final bool isAdminContext;
   final bool printMode;
   final bool isForApproval;
@@ -29,6 +38,7 @@ class InspectionReportPage extends StatefulWidget {
   const InspectionReportPage({
     super.key,
     required this.inspectionId,
+    this.requestId,
     this.isAdminContext = false,
     this.printMode = false,
     this.isForApproval = false,
@@ -42,6 +52,7 @@ class InspectionReportPage extends StatefulWidget {
 class _InspectionReportPageState extends State<InspectionReportPage> {
   late Future<Map<String, dynamic>> _future;
   List<String>? _disclaimerPoints;
+  ({String name, String email, String phone})? _client;
   bool _autoPrintScheduled = false;
 
   @override
@@ -49,6 +60,35 @@ class _InspectionReportPageState extends State<InspectionReportPage> {
     super.initState();
     _future = inspectionRequestsService.getInspectionById(widget.inspectionId);
     _loadDisclaimer();
+    _loadClient();
+  }
+
+  ({String name, String email, String phone})? _clientFromReport(Map<String, dynamic> inspection) {
+    final c = _asMap(inspection['client']);
+    final client = (name: _cleanStr(c['name']), email: _cleanStr(c['email']), phone: _cleanStr(c['phone']));
+    return client == (name: '', email: '', phone: '') ? null : client;
+  }
+
+  Future<void> _loadClient() async {
+    final requestId = (widget.requestId ?? '').trim();
+    if (requestId.isEmpty) return;
+    try {
+      final res = await inspectionRequestsService.getRequestById(requestId);
+      final data = res['data'] is Map ? _asMap(res['data']) : res;
+      final request = data['request'] is Map ? _asMap(data['request']) : data;
+      // The id comes from the URL: never show another report's client.
+      if (_extractId(request['inspectionId']) != widget.inspectionId) return;
+
+      final user = _asMap(request['userId']);
+      if (user.isEmpty || !mounted) return;
+      setState(() => _client = (
+            name: '${_cleanStr(user['firstName'])} ${_cleanStr(user['lastName'])}'.trim(),
+            email: _cleanStr(user['email']),
+            phone: _cleanStr(user['phone']),
+          ));
+    } catch (_) {
+      // The report is still complete without the client section.
+    }
   }
 
   Future<void> _loadDisclaimer() async {
@@ -171,6 +211,7 @@ class _InspectionReportPageState extends State<InspectionReportPage> {
 
             return _ReportView(
               inspection: inspection,
+              client: _client ?? _clientFromReport(inspection),
               onRetry: _retry,
               disclaimerPoints: _disclaimerPoints,
               isAdminContext: widget.isAdminContext,
@@ -203,6 +244,7 @@ class _InspectionReportPageState extends State<InspectionReportPage> {
 
 class _ReportView extends StatefulWidget {
   final Map<String, dynamic> inspection;
+  final ({String name, String email, String phone})? client;
   final VoidCallback onRetry;
   final List<String>? disclaimerPoints;
   final bool isAdminContext;
@@ -210,6 +252,7 @@ class _ReportView extends StatefulWidget {
   final bool isForApproval;
   const _ReportView({
     required this.inspection,
+    this.client,
     required this.onRetry,
     this.disclaimerPoints,
     this.isAdminContext = false,
@@ -546,14 +589,20 @@ class _ReportViewState extends State<_ReportView> {
                   ),
                 );
 
-                // Summary sits under the short Inspector card so this row is
-                // balanced against Report Information (it used to hang under
-                // Overall Rating, leaving empty space beside both).
-                final summaryCard = _QuickSummaryCard(
-                  types: types,
-                  photosCount: _photos.length,
-                  damagesCount: damages.length,
-                );
+                final client = widget.client;
+                final clientCard = client == null
+                    ? null
+                    : _Card(
+                        title: 'Client Information',
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _kv('Name', client.name.isEmpty ? '-' : client.name),
+                            _kv('Email', client.email.isEmpty ? '-' : client.email),
+                            _kv('Mobile', client.phone.isEmpty ? '-' : client.phone),
+                          ],
+                        ),
+                      );
 
                 if (!wide) {
                   return Column(
@@ -562,8 +611,7 @@ class _ReportViewState extends State<_ReportView> {
                       left,
                       const SizedBox(height: 12),
                       right,
-                      const SizedBox(height: 12),
-                      summaryCard,
+                      if (clientCard != null) ...[const SizedBox(height: 12), clientCard],
                     ],
                   );
                 }
@@ -573,7 +621,7 @@ class _ReportViewState extends State<_ReportView> {
                   gap: gap,
                   children: [
                     left,
-                    _FillColumn(gap: gap, children: [right, summaryCard]),
+                    clientCard == null ? right : _FillColumn(gap: gap, children: [right, clientCard]),
                   ],
                 );
               },
@@ -649,6 +697,14 @@ class _ReportViewState extends State<_ReportView> {
 
             const SizedBox(height: 12),
 
+            _QuickSummaryCard(
+              types: types,
+              photosCount: _photos.length,
+              damagesCount: damages.length,
+            ),
+
+            const SizedBox(height: 12),
+
             // Overall Rating + Section Overview
             LayoutBuilder(
               builder: (context, c) {
@@ -658,11 +714,11 @@ class _ReportViewState extends State<_ReportView> {
                   title: 'Overall Rating',
                   child: LayoutBuilder(
                     builder: (context, c2) {
-                      final label = _ratingLabel(overallRating ?? 0);
+                      final label = overallRating == null ? 'NA' : _ratingLabel(overallRating);
 
                       // Narrow cards (phones) can't fit a 300px gauge beside
                       // the details — shrink it and stack the details below.
-                      final stackGauge = c2.maxWidth < 460;
+                      final stackGauge = c2.maxWidth < 420;
                       final gaugeW = math.min(300.0, c2.maxWidth);
                       final gauge = SizedBox(
                         width: gaugeW,
@@ -725,12 +781,14 @@ class _ReportViewState extends State<_ReportView> {
                   );
                 }
 
-                // Equal heights so neither card leaves a gap under it,
-                // however many sections the checklist has.
-                return _EqualHeightRow(
-                  flex: const [7, 5],
-                  gap: 12,
-                  children: [sectionOverviewCard, overallCard],
+                // Each card is only as tall as its own content.
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(flex: 7, child: sectionOverviewCard),
+                    const SizedBox(width: 12),
+                    Expanded(flex: 5, child: overallCard),
+                  ],
                 );
               },
             ),
@@ -857,7 +915,7 @@ class _ReportViewState extends State<_ReportView> {
                 _AdminApprovalResolvedBanner(status: _cleanStr(inspection['status']).toLowerCase()),
             ],
 
-            const SizedBox(height: 18),
+            const SizedBox(height: 64), // keeps "Back to Top" off the last card
           ],
         ),
 
@@ -1060,6 +1118,8 @@ class _ReportViewState extends State<_ReportView> {
       final logoUri  = await webLoad('assets/logo/autoscope_logo_old.png', 'image/png');
       final stampUri = await webLoad('assets/images/company_stamp.png', 'image/png');
       final carUri   = await webLoad('assets/images/car_views/top.jpg', 'image/jpeg');
+      final sigUrl   = _cleanStr(widget.inspection['adminSignature']);
+      final sigBytes = sigUrl.isEmpty ? null : await _cleanSignature(sigUrl);
 
       if (!mounted) return;
 
@@ -1072,6 +1132,8 @@ class _ReportViewState extends State<_ReportView> {
         logoUri: logoUri,
         stampUri: stampUri,
         carImageUri: carUri,
+        signatureUri: sigBytes == null ? '' : 'data:image/png;base64,${base64Encode(sigBytes)}',
+        client: widget.client,
         pdfFileName: fileName,
         contentWidthPx: contentWidth,
       );
@@ -1134,6 +1196,8 @@ class _ReportViewState extends State<_ReportView> {
     String logoUri = '',
     String stampUri = '',
     String carImageUri = '',
+    String signatureUri = '',
+    ({String name, String email, String phone})? client,
     String pdfFileName = 'inspection_report.pdf',
     double contentWidthPx = 1150,
   }) {
@@ -1177,7 +1241,8 @@ class _ReportViewState extends State<_ReportView> {
     }
 
     // Mirrors _RatingChip: grey bg, ★ prefix
-    String ratingChip(dynamic r) {
+    String ratingChip(dynamic r, {bool notApplicable = false}) {
+      if (notApplicable) return '<span class="rchip">NA</span>';
       final v = _toDouble(r);
       if (v == null) return '<span class="rchip">-</span>';
       return '<span class="rchip">★ ${v.toStringAsFixed(1)}</span>';
@@ -1204,7 +1269,7 @@ class _ReportViewState extends State<_ReportView> {
     }
 
     String ratingLabel(double? r) {
-      if (r == null) return 'N/A';
+      if (r == null) return 'NA';
       if (r >= 4.5) return 'Excellent';
       if (r >= 3.5) return 'Good';
       if (r >= 2.0) return 'Average';
@@ -1274,6 +1339,17 @@ class _ReportViewState extends State<_ReportView> {
   <div class="hdr-id">$virId</div>
 </div>''';
 
+    // Goes under the short Inspector block, where the PDF has room. HTML-escaped:
+    // the client types these in themselves.
+    final clientHtml = client == null
+        ? ''
+        : '<div class="card" style="margin-top:12px;flex:1">'
+            '<div class="card-title">Client Information</div>'
+            '${kv('Name', htmlEscape.convert(client.name))}'
+            '${kv('Email', htmlEscape.convert(client.email))}'
+            '${kv('Mobile', htmlEscape.convert(client.phone))}'
+            '</div>';
+
     // Report Information + Inspector — matches the two _Card widgets side by side
     final infoHtml = '''
 <div class="row-2 info-row" style="margin-bottom:12px">
@@ -1286,10 +1362,13 @@ class _ReportViewState extends State<_ReportView> {
     ${kv('Created At', createDate.isEmpty ? '-' : createDate)}
     ${kv('Updated At', updateDate.isEmpty ? '-' : updateDate)}
   </div>
-  <div class="card">
+  <div style="display:flex;flex-direction:column">
+  <div class="card"${client == null ? ' style="flex:1"' : ''}>
     <div class="card-title">Inspector</div>
     ${kv('Inspector', inspName.isEmpty ? '-' : inspName)}
     ${kv('Email', inspEmail.isEmpty ? '-' : inspEmail)}
+  </div>
+  $clientHtml
   </div>
 </div>''';
 
@@ -1299,16 +1378,17 @@ class _ReportViewState extends State<_ReportView> {
     final sectionTiles = types.map((t) {
       final tm    = _asMap(t);
       final name  = s(tm['typeName']).isEmpty ? 'Section' : s(tm['typeName']);
-      final avg   = _toDouble(tm['averageRating']) ?? 0.0;
+      final notApplicable = _isSectionNotApplicable(tm);
+      final avg   = notApplicable ? 0.0 : _toDouble(tm['averageRating']) ?? 0.0;
       final items = (tm['checklistItems'] as List?) ?? const [];
-      final tone  = tileTone(avg);
+      final tone  = notApplicable ? ['#616161', 'rgba(0,0,0,0.06)', 'rgba(0,0,0,0.12)'] : tileTone(avg);
       final fg = tone[0], bg = tone[1], bd = tone[2];
       final pct = (avg / 5.0).clamp(0.0, 1.0) * 100;
       return '''<div class="sec-tile">
   <div class="sec-tile-head">
     <div class="sec-tile-icon">▤</div>
     <div class="sec-tile-name">$name</div>
-    <div class="sec-tile-badge" style="background:$bg;color:$fg;border:1px solid $bd">★ ${avg.toStringAsFixed(2)}</div>
+    <div class="sec-tile-badge" style="background:$bg;color:$fg;border:1px solid $bd">★ ${notApplicable ? 'NA' : avg.toStringAsFixed(2)}</div>
   </div>
   <div class="sec-tile-items">${items.length} items</div>
   <div class="sec-tile-bar-track"><div class="sec-tile-bar-fill" style="width:${pct.toStringAsFixed(1)}%;background:$fg"></div></div>
@@ -1454,6 +1534,16 @@ class _ReportViewState extends State<_ReportView> {
   </div>
 </div>''';
 
+    // Any number of photos, 5 per row. Each row is kept whole on a page, so no
+    // photo is ever cut in two.
+    String photoRows(List<String> urls, {String title = ''}) => [
+          for (var i = 0; i < urls.length; i += 5)
+            '<div class="photo-row">'
+                '${i == 0 ? title : ''}'
+                '<div class="photo-grid">${urls.skip(i).take(5).map((u) => '<img class="photo-thumb" src="$u" alt="">').join('')}</div>'
+                '</div>',
+        ].join('');
+
     // Damages — matches _DamagesBlock with canvas map + _DamagePreview list
     final damageJson = '[${damages.map((dp) => '{"x":${dp.x},"y":${dp.y}}').join(',')}]';
 
@@ -1472,8 +1562,7 @@ class _ReportViewState extends State<_ReportView> {
         : damages.asMap().entries.map((e) {
             final i  = e.key;
             final dp = e.value;
-            final imgs = dp.images.isEmpty ? ''
-                : '<div class="photo-grid" style="margin-top:8px">${dp.images.map((u) => '<img class="photo-thumb" src="$u" alt="">').join('')}</div>';
+            final imgs = photoRows(dp.images);
             return '''<div class="dmg-row">
   <div class="dmg-dot">${i + 1}</div>
   <div style="flex:1">
@@ -1490,18 +1579,19 @@ class _ReportViewState extends State<_ReportView> {
   $dmgItems
 </div>''';
 
-    // Photos — matches _PhotosBlock overview
+    // Photos — matches _PhotosBlock overview; the heading stays with row 1.
     final photosHtml = allPhotos.isEmpty ? '' : '''
 <div class="card" style="margin-bottom:12px">
-  <div class="card-title">Photos</div>
-  <div class="photo-grid">${allPhotos.map((u) => '<img class="photo-thumb" src="$u" alt="">').join('')}</div>
+  ${photoRows(allPhotos, title: '<div class="card-title">Photos</div>')}
 </div>''';
 
     // Checklist — matches _ChecklistSection + _ChecklistRow (4 equal columns)
     final clSections = types.map((t) {
       final tm    = _asMap(t);
       final name  = s(tm['typeName']).isEmpty ? 'Section' : s(tm['typeName']);
-      final avg   = s(tm['averageRating']);
+      final notApplicable = _isSectionNotApplicable(tm);
+      final avg   = _toDouble(tm['averageRating']) ?? 0.0;
+      final tone  = notApplicable ? ['#616161', 'rgba(0,0,0,0.06)', 'rgba(0,0,0,0.12)'] : tileTone(avg);
       final items = (tm['checklistItems'] as List?) ?? const [];
 
       final rows = items.map((it) {
@@ -1513,7 +1603,7 @@ class _ReportViewState extends State<_ReportView> {
         return '''<div class="cl-row">
   <div><span class="cl-pos">${pos.isNotEmpty ? "$pos." : ""}</span> <span class="cl-label">$label</span></div>
   <div>${statusChip(status)}</div>
-  <div>${ratingChip(im['rating'])}</div>
+  <div>${ratingChip(im['rating'], notApplicable: _isNotApplicable(status))}</div>
   <div class="cl-remarks">$remark</div>
 </div>''';
       }).join('');
@@ -1521,7 +1611,7 @@ class _ReportViewState extends State<_ReportView> {
       return '''<div class="cl-section">
   <div class="cl-hdr">
     <span class="cl-name">$name</span>
-    <span class="cl-avg">Avg: ${avg.isEmpty ? '-' : avg}</span>
+    <span class="sec-tile-badge" style="background:${tone[1]};color:${tone[0]};border:1px solid ${tone[2]}">★ Avg: ${notApplicable ? 'NA' : avg.toStringAsFixed(2)}</span>
   </div>
   <div class="box" style="border-radius:0 0 14px 14px;padding:0">
     $rows
@@ -1566,26 +1656,29 @@ class _ReportViewState extends State<_ReportView> {
 </div>''';
 
     // Authorized By — matches _AuthorizedBySection
-    final sigUrl     = s(inspection['adminSignature']);
+    final sigUrl     = signatureUri.isNotEmpty ? signatureUri : s(inspection['adminSignature']);
     final approvedBy = s(inspection['approvedByName'] ?? inspection['adminName'] ?? '');
     final sigBlock = sigUrl.isNotEmpty
-        ? '<img src="$sigUrl" style="height:80px;max-width:220px;border-radius:6px;margin-top:8px;display:block" alt="Signature">'
-        : '<div style="width:200px;height:72px;border:1px solid rgba(0,0,0,0.12);border-radius:6px;margin-top:8px"></div>';
+        ? '<img src="$sigUrl" style="max-height:90px;max-width:180px" alt="Signature">'
+        : '';
+    final stampBlock = stampUri.isNotEmpty ? '<img src="$stampUri" width="130" height="130" alt="">' : '';
 
     final authorizedHtml = '''
 <div class="card auth-block" style="margin-bottom:12px">
   <div class="card-title">Authorized By</div>
-  <div class="auth-company">AUTO SCOPE INSPECTION AND PRICING SERVICES - L.L.C - S.P.C</div>
-  <div class="auth-sub">Abu Dhabi, U.A.E</div>
-  <div style="display:flex;gap:48px;margin-top:20px;flex-wrap:wrap;align-items:flex-start">
-    <div>
-      <div class="auth-lbl">Company Stamp</div>
-      ${stampUri.isNotEmpty ? '<img src="$stampUri" width="140" height="140" style="object-fit:contain;display:block;margin-top:6px" alt="">' : '<div style="width:120px;height:120px;border:1.5px solid rgba(0,0,0,0.12);border-radius:50%;display:flex;align-items:center;justify-content:center;color:rgba(0,0,0,0.3);font-weight:700;margin-top:6px">STAMP</div>'}
+  <div class="auth-row">
+    <div style="flex:1">
+      <div class="auth-company">AUTO SCOPE INSPECTION AND PRICING SERVICES - L.L.C - S.P.C</div>
+      <div class="auth-sub">Abu Dhabi, U.A.E</div>
     </div>
-    <div>
+    <div class="auth-box">
+      <div class="auth-img">$sigBlock</div>
+      ${approvedBy.isNotEmpty ? '<div class="auth-name">$approvedBy</div>' : ''}
       <div class="auth-lbl">Authorized Signature</div>
-      $sigBlock
-      ${approvedBy.isNotEmpty ? '<div style="margin-top:6px;font-weight:700">$approvedBy</div>' : ''}
+    </div>
+    <div class="auth-box">
+      <div class="auth-img">$stampBlock</div>
+      <div class="auth-lbl">Company Stamp</div>
     </div>
   </div>
 </div>''';
@@ -1606,12 +1699,12 @@ class _ReportViewState extends State<_ReportView> {
 
     /* _HeaderRow */
     .hdr { display: flex; align-items: center; margin-bottom: 18px }
-    .hdr-title { flex: 1; text-align: center; font-size: 24px; font-weight: 900 }
+    .hdr-title { flex: 1; text-align: center; font-size: 28px; font-weight: 900 }
     .hdr-id { min-width: 80px; text-align: right; font-size: 11px; color: #aaa }
 
     /* _Card  (elevation:0, color: Colors.black.withValues(alpha:0.02)) */
     .card { background: rgba(0,0,0,0.02); border-radius: 12px; padding: 14px; margin-bottom: 0 }
-    .card-title { font-size: 16px; font-weight: 900; margin-bottom: 10px }
+    .card-title { font-size: 18px; font-weight: 900; margin-bottom: 10px }
 
     /* Sub-section boxes (_VehicleDetailsCard, _SubSectionMapCard — white bg, rgba(0,0,0,0.06) border, 14px radius) */
     .box { background: white; border-radius: 14px; border: 1px solid rgba(0,0,0,0.06); padding: 12px }
@@ -1664,9 +1757,10 @@ class _ReportViewState extends State<_ReportView> {
     .cl-section { margin-bottom: 12px; break-inside: avoid }
     .cl-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px }
     .cl-name { font-weight: 900; font-size: 14px }
-    .cl-avg { font-size: 12px; color: rgba(0,0,0,0.54) }
     /* 4 equal columns matching _ChecklistRow expanded layout */
-    .cl-row { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 12px; padding: 10px 12px; border-top: 1px solid rgba(0,0,0,0.06); align-items: start; font-size: 13px }
+    .cl-row { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 12px; padding: 10px 12px; border-top: 1px solid rgba(0,0,0,0.06); align-items: center; font-size: 13px }
+    /* Full-column boxes with centered text, as in the app */
+    .cl-row .chip, .cl-row .rchip { display: block; text-align: center }
     .cl-pos { font-weight: 900; color: rgba(0,0,0,0.54) }
     .cl-label { font-weight: 800 }
     .cl-remarks { color: rgba(0,0,0,0.87); line-height: 1.25 }
@@ -1679,6 +1773,9 @@ class _ReportViewState extends State<_ReportView> {
 
     /* Photos grid */
     .photo-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px }
+    /* Padding, not margin: html2pdf puts a spacer before a row it moves to the
+       next page, and a lost "row + row" margin left 8px of photo behind. */
+    .photo-row { padding-top: 8px }
     .photo-thumb { width: 100%; aspect-ratio: 4/3; object-fit: cover; border-radius: 8px; display: block }
 
     /* _DisclaimerContent (numbered) */
@@ -1689,7 +1786,11 @@ class _ReportViewState extends State<_ReportView> {
     /* _AuthorizedBySection */
     .auth-company { font-weight: 900; font-size: 14px }
     .auth-sub { color: rgba(0,0,0,0.54); font-size: 13px; margin-top: 2px }
-    .auth-lbl { font-weight: 700; font-size: 11px; color: rgba(0,0,0,0.54); text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 6px }
+    .auth-lbl { font-weight: 700; font-size: 12px; color: rgba(0,0,0,0.54) }
+    .auth-row { display: flex; align-items: center; gap: 32px }
+    .auth-box { width: 190px; flex: none; align-self: flex-start; text-align: center }
+    .auth-img { height: 139px; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid rgba(0,0,0,0.38); display: flex; align-items: flex-end; justify-content: center }
+    .auth-name { font-weight: 700; font-size: 13px }
 
     .muted { color: rgba(0,0,0,0.54) }
 
@@ -1708,6 +1809,7 @@ class _ReportViewState extends State<_ReportView> {
     #car-map-wrapper,
     .cl-section,
     .dmg-row,
+    .photo-row,
     .auth-block {
       break-inside: avoid;
       page-break-inside: avoid;
@@ -2001,23 +2103,14 @@ class _SectionOverviewTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final name = _cleanStr(type['typeName']).isEmpty ? 'Section' : _cleanStr(type['typeName']);
-    final avg = _toDouble(type['averageRating']) ?? 0.0;
+    final notApplicable = _isSectionNotApplicable(type);
+    final avg = notApplicable ? 0.0 : _toDouble(type['averageRating']) ?? 0.0;
     final items = (type['checklistItems'] as List?) ?? const [];
     final itemCount = items.length;
 
     final v = (avg / 5.0).clamp(0.0, 1.0);
 
-    Color toneFg() {
-      if (avg >= 4.5) return Colors.green.shade800;
-      if (avg >= 3.5) return Colors.blue.shade800;
-      if (avg >= 2.0) return Colors.orange.shade900;
-      return Colors.red.shade800;
-    }
-
-    Color toneBg() {
-      final fg = toneFg();
-      return fg.withValues(alpha: 0.10);
-    }
+    final tone = _sectionTone(type);
 
     return MouseRegion(
       cursor: onTap != null ? SystemMouseCursors.click : MouseCursor.defer,
@@ -2055,25 +2148,7 @@ class _SectionOverviewTile extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: toneBg(),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: toneFg().withValues(alpha: 0.18)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.star, size: 14, color: toneFg()),
-                    const SizedBox(width: 6),
-                    Text(
-                      avg.toStringAsFixed(2),
-                      style: TextStyle(fontWeight: FontWeight.w900, color: toneFg()),
-                    ),
-                  ],
-                ),
-              ),
+              _SectionRatingPill(type: type),
             ],
           ),
           const SizedBox(height: 8),
@@ -2088,12 +2163,54 @@ class _SectionOverviewTile extends StatelessWidget {
               value: v,
               minHeight: 6,
               backgroundColor: Colors.black.withValues(alpha: 0.06),
-              valueColor: AlwaysStoppedAnimation<Color>(toneFg().withValues(alpha: 0.85)),
+              valueColor: AlwaysStoppedAnimation<Color>(tone.withValues(alpha: 0.85)),
             ),
           ),
         ],
       ),
         ),
+      ),
+    );
+  }
+}
+
+Color _sectionTone(Map<String, dynamic> type) {
+  if (_isSectionNotApplicable(type)) return Colors.grey.shade700;
+  final avg = _toDouble(type['averageRating']) ?? 0.0;
+  if (avg >= 4.5) return Colors.green.shade800;
+  if (avg >= 3.5) return Colors.blue.shade800;
+  if (avg >= 2.0) return Colors.orange.shade900;
+  return Colors.red.shade800;
+}
+
+/// Section average as a colored star pill (Section Overview and Checklist).
+class _SectionRatingPill extends StatelessWidget {
+  final Map<String, dynamic> type;
+  final String label;
+  const _SectionRatingPill({required this.type, this.label = ''});
+
+  @override
+  Widget build(BuildContext context) {
+    final tone = _sectionTone(type);
+    final avg = _toDouble(type['averageRating']) ?? 0.0;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: tone.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: tone.withValues(alpha: 0.18)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.star, size: 14, color: tone),
+          const SizedBox(width: 6),
+          Text(
+            '$label${_isSectionNotApplicable(type) ? 'NA' : avg.toStringAsFixed(2)}',
+            style: TextStyle(fontWeight: FontWeight.w900, color: tone),
+          ),
+        ],
       ),
     );
   }
@@ -2241,7 +2358,7 @@ class _DamagesBlockState extends State<_DamagesBlock> {
           children: [
             Text(
               'Damages (${widget.damages.length})',
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+              style: _kSectionHeading,
             ),
             const SizedBox(height: 10),
             // Full-width landscape damage map
@@ -2521,7 +2638,7 @@ class _PhotosBlock extends StatelessWidget {
                 Expanded(
                   child: Text(
                     'Photos  (${photos.length}) • click thumbnail to preview',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+                    style: _kSectionHeading,
                   ),
                 ),
                 FilledButton.tonalIcon(
@@ -2800,7 +2917,7 @@ class _VideosBlock extends StatelessWidget {
           children: [
             Text(
               'Videos  (${videos.length}) • click to play',
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+              style: _kSectionHeading,
             ),
             const SizedBox(height: 12),
             for (final s in sections) ...[
@@ -3049,8 +3166,6 @@ class _ChecklistSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final name = _cleanStr(type['typeName']).isEmpty ? 'Section' : _cleanStr(type['typeName']);
-    final avg = type['averageRating'];
-
     final items = (type['checklistItems'] as List?) ?? const [];
     if (items.isEmpty) {
       return Column(
@@ -3059,7 +3174,7 @@ class _ChecklistSection extends StatelessWidget {
           Row(
             children: [
               Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.w900))),
-              _SmallMuted('Avg: ${_cleanStr(avg).isEmpty ? '-' : _cleanStr(avg)}'),
+              _SectionRatingPill(type: type, label: 'Avg: '),
             ],
           ),
           const SizedBox(height: 10),
@@ -3074,7 +3189,7 @@ class _ChecklistSection extends StatelessWidget {
         Row(
           children: [
             Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.w900))),
-            _SmallMuted('Avg: ${_cleanStr(avg).isEmpty ? '-' : _cleanStr(avg)}'),
+            _SectionRatingPill(type: type, label: 'Avg: '),
           ],
         ),
         const SizedBox(height: 10),
@@ -3138,7 +3253,7 @@ class _ChecklistRow extends StatelessWidget {
               const SizedBox(width: 12),
               // Column 3: rating chip (25%)
               Expanded(
-                child: _RatingChip(rating: rating),
+                child: _RatingChip(rating: rating, notApplicable: _isNotApplicable(status)),
               ),
               const SizedBox(width: 12),
               // Column 4: remarks (25%)
@@ -3301,20 +3416,23 @@ class _HeaderRow extends StatelessWidget {
     final titleText = Text(
       title,
       textAlign: TextAlign.center,
-      style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w900),
+      style: const TextStyle(fontFamily: 'ReportHeading', fontSize: 28, fontWeight: FontWeight.w700),
     );
 
     // Logo left, buttons right — floats above title without affecting its centering
     final bar = Row(
           children: [
-            Flexible(
-              child: Image.asset(
-                'assets/logo/autoscope_logo_old.png',
-                height: narrow ? 64 : 104,
-                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            // Takes all the spare width, which pushes the buttons to the right edge.
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Image.asset(
+                  'assets/logo/autoscope_logo_old.png',
+                  height: narrow ? 64 : 104,
+                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                ),
               ),
             ),
-            const Spacer(),
             if (showReview)
               Tooltip(
                 message: reviewSubmitted ? 'Review submitted' : 'Give review',
@@ -3668,7 +3786,7 @@ class _Card extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+            Text(title, style: _kSectionHeading),
             const SizedBox(height: 10),
             child,
           ],
@@ -3750,125 +3868,122 @@ class _AuthorizedBySection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
+    const company = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
+        Text(
           'AUTO SCOPE INSPECTION AND PRICING SERVICES - L.L.C - S.P.C',
-          style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14),
+          style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15, height: 1.35),
         ),
-        const SizedBox(height: 2),
-        const Text(
-          'Abu Dhabi, U.A.E',
-          style: TextStyle(color: Colors.black54, fontSize: 13),
-        ),
-        const SizedBox(height: 20),
-        LayoutBuilder(
-          builder: (context, c) {
-            final wide = c.maxWidth >= 500;
-            final stamp = _StampBox();
-            final sig = _SigBox(
-              signatureUrl: adminSignatureUrl,
-              approvedByName: approvedByName,
-            );
-            if (!wide) {
-              return Column(
+        SizedBox(height: 4),
+        Text('Abu Dhabi, U.A.E', style: TextStyle(color: Colors.black54, fontSize: 13)),
+      ],
+    );
+
+    final signature = _SignOffBox(
+      label: 'Authorized Signature',
+      name: approvedByName,
+      child: adminSignatureUrl.isEmpty ? null : _SignatureImage(url: adminSignatureUrl),
+    );
+    final stamp = _SignOffBox(
+      label: 'Company Stamp',
+      child: Image.asset(
+        'assets/images/company_stamp.png',
+        fit: BoxFit.contain,
+        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+      ),
+    );
+
+    return LayoutBuilder(
+      builder: (context, c) {
+        // Phones: company on top, signature and stamp side by side below.
+        if (c.maxWidth < 760) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              company,
+              const SizedBox(height: 20),
+              Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [stamp, const SizedBox(height: 24), sig],
-              );
-            }
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [stamp, const SizedBox(width: 48), sig],
-            );
-          },
-        ),
-      ],
+                children: [
+                  Expanded(child: signature),
+                  const SizedBox(width: 20),
+                  Expanded(child: stamp),
+                ],
+              ),
+            ],
+          );
+        }
+        return Row(
+          children: [
+            const Expanded(child: company),
+            const SizedBox(width: 40),
+            SizedBox(width: 200, child: signature),
+            const SizedBox(width: 40),
+            SizedBox(width: 200, child: stamp),
+          ],
+        );
+      },
     );
   }
 }
 
-class _StampBox extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Company Stamp',
-          style: TextStyle(color: Colors.black54, fontWeight: FontWeight.w700, fontSize: 12),
-        ),
-        const SizedBox(height: 10),
-        SizedBox(
-          width: 140,
-          height: 140,
-          child: Image.asset(
-            'assets/images/company_stamp.png',
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => Container(
-              width: 140,
-              height: 140,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.black26, width: 1.5),
-              ),
-              child: const Center(
-                child: Text(
-                  'STAMP',
-                  style: TextStyle(color: Colors.black26, fontWeight: FontWeight.w700),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
+/// A signature or stamp sitting on a line, with its label centered below.
+class _SignOffBox extends StatelessWidget {
+  final String label;
+  final String name;
+  final Widget? child;
 
-class _SigBox extends StatelessWidget {
-  final String signatureUrl;
-  final String approvedByName;
-
-  const _SigBox({this.signatureUrl = '', this.approvedByName = ''});
+  const _SignOffBox({required this.label, this.name = '', this.child});
 
   @override
   Widget build(BuildContext context) {
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-          'Authorized Signature',
-          style: TextStyle(color: Colors.black54, fontWeight: FontWeight.w700, fontSize: 12),
-        ),
-        const SizedBox(height: 10),
-        Container(
-          width: 200,
-          height: 80,
-          decoration: BoxDecoration(
-            border: Border.all(color: Colors.black26),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: signatureUrl.isNotEmpty
-              ? ClipRRect(
-                  borderRadius: BorderRadius.circular(7),
-                  child: _NetImageBox(
-                    url: signatureUrl,
-                    width: 200,
-                    height: 80,
-                    fit: BoxFit.contain,
-                  ),
-                )
-              : null,
-        ),
-        if (approvedByName.isNotEmpty) ...[
-          const SizedBox(height: 6),
+        SizedBox(height: 130, child: child),
+        const SizedBox(height: 8),
+        const Divider(height: 1, thickness: 1, color: Colors.black38),
+        const SizedBox(height: 8),
+        if (name.isNotEmpty)
           Text(
-            approvedByName,
+            name,
+            textAlign: TextAlign.center,
             style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
           ),
-        ],
+        Text(
+          label,
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: Colors.black54, fontWeight: FontWeight.w700, fontSize: 12),
+        ),
       ],
+    );
+  }
+}
+
+class _SignatureImage extends StatelessWidget {
+  final String url;
+  const _SignatureImage({required this.url});
+
+  @override
+  Widget build(BuildContext context) {
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: SizedBox(
+        width: 180,
+        height: 90,
+        child: FutureBuilder<Uint8List?>(
+          future: _cleanSignature(url),
+          builder: (context, snap) {
+            if (snap.connectionState != ConnectionState.done) return const SizedBox.shrink();
+            final bytes = snap.data;
+            if (bytes != null) {
+              return Image.memory(bytes, fit: BoxFit.contain, alignment: Alignment.bottomCenter);
+            }
+            return _NetImageBox(url: url, width: 180, height: 90, fit: BoxFit.contain);
+          },
+        ),
+      ),
     );
   }
 }
@@ -4241,16 +4356,6 @@ class _RejectDialogState extends State<_RejectDialog> {
   }
 }
 
-class _SmallMuted extends StatelessWidget {
-  final String text;
-  const _SmallMuted(this.text);
-
-  @override
-  Widget build(BuildContext context) {
-    return Text(text, style: const TextStyle(color: Colors.black54, fontWeight: FontWeight.w700));
-  }
-}
-
 class _Badge extends StatelessWidget {
   final String text;
   final _Tone tone;
@@ -4302,14 +4407,19 @@ class _StatusChip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(999)),
-      child: Text(status, style: TextStyle(fontWeight: FontWeight.w900, color: fg)),
+      child: Text(
+        status,
+        textAlign: TextAlign.center,
+        style: TextStyle(fontWeight: FontWeight.w900, color: fg),
+      ),
     );
   }
 }
 
 class _RatingChip extends StatelessWidget {
   final dynamic rating;
-  const _RatingChip({required this.rating});
+  final bool notApplicable;
+  const _RatingChip({required this.rating, this.notApplicable = false});
 
   @override
   Widget build(BuildContext context) {
@@ -4320,7 +4430,11 @@ class _RatingChip extends StatelessWidget {
         color: Colors.black.withValues(alpha: 0.06),
         borderRadius: BorderRadius.circular(999),
       ),
-      child: Text('★ $text', style: const TextStyle(fontWeight: FontWeight.w900)),
+      child: Text(
+        notApplicable ? 'NA' : '★ $text',
+        textAlign: TextAlign.center,
+        style: const TextStyle(fontWeight: FontWeight.w900),
+      ),
     );
   }
 }
@@ -4466,6 +4580,27 @@ String _cleanStr(dynamic v) {
   if (s.isEmpty || s == 'null') return '';
   return s;
 }
+
+/// Items left out of the rating (their stored rating is a meaningless 0).
+bool _isNotApplicable(dynamic status) => const {'not applicable', 'not checked', 'n/a', 'na'}
+    .contains(_cleanStr(status).toLowerCase());
+
+/// True when a section has nothing to rate: every item is Not Applicable.
+bool _isSectionNotApplicable(Map<String, dynamic> type) {
+  final items = (type['checklistItems'] as List?) ?? const [];
+  return items.isNotEmpty && items.every((it) => _isNotApplicable(_asMap(it)['status']));
+}
+
+// Cleaned signatures by URL (null = couldn't be cleaned, show the original).
+final Map<String, Future<Uint8List?>> _cleanSignatures = {};
+
+Future<Uint8List?> _cleanSignature(String url) => _cleanSignatures.putIfAbsent(url, () async {
+      try {
+        final res = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 15));
+        if (res.statusCode == 200) return await removeSignatureBackground(res.bodyBytes);
+      } catch (_) {}
+      return null;
+    });
 
 double? _toDouble(dynamic v) {
   if (v == null) return null;

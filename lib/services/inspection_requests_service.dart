@@ -194,6 +194,37 @@ class InspectionRequestsService {
     return (requests: items, total: total, totalPages: totalPages);
   }
 
+  /// Every request for the admin / every job for the inspector, so the status
+  /// tabs, search and date filters cover all of them and not just one page.
+  Future<List<Map<String, dynamic>>> listAllAdminRequests() => _loadAllPages(
+      (page, limit) => listAdminRequestsPaged(page: page, limit: limit));
+
+  Future<List<Map<String, dynamic>>> listAllInspectorAssigned() => _loadAllPages(
+      (page, limit) => listInspectorAssignedPaged(page: page, limit: limit));
+
+  Future<List<Map<String, dynamic>>> _loadAllPages(
+    Future<({List<Map<String, dynamic>> requests, int total, int totalPages})> Function(int page, int limit) load,
+  ) async {
+    const limit = 100;
+    const maxPages = 500; // hard stop against a misbehaving paginator
+    final out = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    for (var page = 1; page <= maxPages; page++) {
+      final res = await load(page, limit);
+      var added = 0;
+      for (final r in res.requests) {
+        // De-dupe: rows can shift between pages while we load.
+        final id = (r['_id'] ?? r['id'] ?? '').toString();
+        if (id.isNotEmpty && !seen.add(id)) continue;
+        out.add(r);
+        added++;
+      }
+      // A full page with no page count reported may still have more after it.
+      if (added == 0 || (page >= res.totalPages && res.requests.length < limit)) break;
+    }
+    return out;
+  }
+
   Future<List<Map<String, dynamic>>> listInspectorAssigned() async {
     final res = await apiClient.getJson('/inspection-requests/inspector/assigned');
 

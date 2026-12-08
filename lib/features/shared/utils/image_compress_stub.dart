@@ -13,3 +13,5 @@ Future<Uint8List> compressImageBytesForUpload(
 }) async {
   return originalBytes;
 }
+
+Future<Uint8List?> removeSignatureBackground(Uint8List originalBytes) async => null;

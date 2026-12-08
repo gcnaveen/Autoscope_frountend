@@ -77,6 +77,23 @@ class UsersService {
     return null;
   }
 
+  /// Every inspector. [listUsers] only gets the API's first page (10 users of
+  /// any role), so inspectors can be missing from it.
+  Future<List<AppUser>> listAllInspectors() async {
+    const limit = 100; // API maximum
+    final byId = <String, AppUser>{};
+    for (var page = 1;; page++) {
+      final res = await listUsersPaged(page: page, limit: limit, role: 'inspector');
+      final before = byId.length;
+      for (final u in res.users) {
+        byId[u.id] = u;
+      }
+      // Also stop on a page with nothing new, so a wrong page count can't loop.
+      if (page >= res.totalPages || byId.length == before) break;
+    }
+    return byId.values.toList();
+  }
+
   Future<List<AppUser>> listUsers() async {
     final ts = DateTime.now().millisecondsSinceEpoch;
     final res = await apiClient.getJson('/users?ts=$ts');

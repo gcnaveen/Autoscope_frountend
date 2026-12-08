@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../shared/app_shell.dart';
+import '../../../shared/utils/request_status.dart';
 import '../../../shared/widgets/pagination_bar.dart';
+import '../../../shared/widgets/status_tabs.dart';
 import '../../../../services/service_locator.dart';
 import '../../../shared/top_snackbar.dart';
 import 'widgets/inspection_request_manage_dialog.dart';
@@ -19,9 +21,8 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
   final _scrollCtrl = ScrollController();
 
   List<_RequestRow> _items = [];
+  String? _tab; // status shown, null = All
   int _page = 1;
-  int _totalPages = 1;
-  int _totalItems = 0;
   static const int _pageSize = 20;
   bool _loading = true;
   String? _error;
@@ -29,7 +30,7 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
   @override
   void initState() {
     super.initState();
-    _loadPage(1);
+    _load();
   }
 
   @override
@@ -39,23 +40,15 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
     super.dispose();
   }
 
-  Future<void> _loadPage(int page) async {
+  Future<void> _load() async {
     setState(() { _loading = true; _error = null; });
     try {
-      final result = await inspectionRequestsService.listAdminRequestsPaged(
-        page: page,
-        limit: _pageSize,
-      );
+      final result = await inspectionRequestsService.listAllAdminRequests();
       if (!mounted) return;
-      final rows = result.requests
-          .whereType<Map>()
-          .map((x) => _RequestRow.fromJson(Map<String, dynamic>.from(x)))
-          .toList();
+      final rows = result.map(_RequestRow.fromJson).toList();
       setState(() {
         _items = rows;
-        _page = page;
-        _totalPages = result.totalPages;
-        _totalItems = result.total;
+        _page = 1;
         _loading = false;
       });
     } catch (e) {
@@ -66,15 +59,14 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
 
   void _reload() {
     _searchCtrl.clear();
-    _loadPage(1);
+    _load();
   }
 
   void _goToPage(int p) {
-    _searchCtrl.clear();
     if (_scrollCtrl.hasClients) {
       _scrollCtrl.animateTo(0, duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
     }
-    _loadPage(p);
+    setState(() => _page = p);
   }
 
   Future<void> _openManage(_RequestRow r) async {
@@ -100,7 +92,8 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
       return;
     }
     final isPending = r.status.toLowerCase() == 'pending_admin_approval';
-    context.go('/dashboard/admin/inspections/$id/report${isPending ? '?review=1' : ''}');
+    final query = 'requestId=${Uri.encodeQueryComponent(r.mongoId)}${isPending ? '&review=1' : ''}';
+    context.go('/dashboard/admin/inspections/$id/report?$query');
   }
 
   @override
@@ -109,9 +102,16 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
     final isMobile = w < 720;
 
     final q = _searchCtrl.text.trim().toLowerCase();
-    final filtered = q.isEmpty
+    final counts = countByStatus(_items.map((r) => normalizeRequestStatus(r.status)));
+    // The selected status may have no jobs left after a reload → show All.
+    final tab = counts.containsKey(_tab) ? _tab : null;
+    final inTab = tab == null
         ? _items
-        : _items.where((r) {
+        : _items.where((r) => normalizeRequestStatus(r.status) == tab).toList();
+    final filtered = q.isEmpty
+        ? inTab
+        : inTab.where((r) {
+            if (matchesReportNumber(q, requestId: r.requestId, inspectionId: r.inspectionId)) return true;
             final hay = <String>[
               r.requestId,
               r.city,
@@ -127,6 +127,9 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
             ].join(' ').toLowerCase();
             return hay.contains(q);
           }).toList();
+    final totalPages = (filtered.length / _pageSize).ceil().clamp(1, 999999);
+    final page = _page.clamp(1, totalPages);
+    final visible = filtered.skip((page - 1) * _pageSize).take(_pageSize);
 
     return AppShell(
       title: 'Inspection Requests',
@@ -157,7 +160,7 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
                 children: [
                   TextField(
                     controller: _searchCtrl,
-                    onChanged: (_) => setState(() {}),
+                    onChanged: (_) => setState(() => _page = 1),
                     decoration: InputDecoration(
                       prefixIcon: const Icon(Icons.search),
                       hintText: 'Search by requestId / city / type / customer / vehicle / inspector...',
@@ -165,6 +168,17 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
                     ),
                   ),
                   const SizedBox(height: 12),
+                  if (_items.isNotEmpty) ...[
+                    StatusTabs(
+                      counts: counts,
+                      selected: tab,
+                      onSelected: (s) => setState(() {
+                        _tab = s;
+                        _page = 1;
+                      }),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   if (_loading)
                     const Padding(
                       padding: EdgeInsets.all(40),
@@ -181,7 +195,7 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
                       child: Text('No inspection requests found.'),
                     )
                   else ...[
-                    ...filtered.map(
+                    ...visible.map(
                       (r) => _RequestCard(
                         key: ValueKey('req-${r.mongoId}'),
                         r: r,
@@ -190,15 +204,15 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
                         onViewReport: () => _openReport(r),
                       ),
                     ),
-                    if (_totalPages > 1 && q.isEmpty) ...[
+                    if (totalPages > 1) ...[
                       const SizedBox(height: 12),
                       PaginationBar(
-                        currentPage: _page,
-                        totalPages: _totalPages,
-                        totalItems: _totalItems,
+                        currentPage: page,
+                        totalPages: totalPages,
+                        totalItems: filtered.length,
                         pageSize: _pageSize,
-                        onPrev: _page > 1 ? () => _goToPage(_page - 1) : null,
-                        onNext: _page < _totalPages ? () => _goToPage(_page + 1) : null,
+                        onPrev: page > 1 ? () => _goToPage(page - 1) : null,
+                        onNext: page < totalPages ? () => _goToPage(page + 1) : null,
                       ),
                     ],
                   ],

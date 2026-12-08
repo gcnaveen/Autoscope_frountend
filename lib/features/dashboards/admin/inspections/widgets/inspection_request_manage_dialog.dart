@@ -76,7 +76,7 @@ class _InspectionRequestManageDialogState extends State<InspectionRequestManageD
   }
 
   Future<List<AppUser>> _loadInspectors() async {
-    final all = await usersService.listUsers();
+    final all = await usersService.listAllInspectors();
 
     final inspectors = all
         .where((u) =>

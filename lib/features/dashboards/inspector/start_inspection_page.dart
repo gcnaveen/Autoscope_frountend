@@ -189,6 +189,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
   VehicleCatalog? _catalog;
   String? selectedVariant;
   Map<String, dynamic>? selectedEngineSpec;
+  bool _engineIsOther = false; // Engine dropdown set to "Other" (engine not in catalog)
 
   // ============================
   // CHECKLIST STATE
@@ -217,7 +218,6 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
   // Configurable — loaded from the backend via DropdownConfigService.load()
   List<String> _transmissionOptions    = const [];
   List<String> _fuelTypeOptions        = const [];
-  List<String> _gradeVariantOptions    = const [];
   List<String> _cylinderSizeOptions    = const [];
   List<String> _driveTrainOptions      = const [];
   List<String> _specsOptions           = const [];  // no 'OTHER' — appended in UI
@@ -290,6 +290,11 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       'bodyType',
       'seats', 'interiorColor', 'exteriorColor', 'upholstery', 'numberOfKeys',
       'doors', 'servicedWith',
+      // Fixed-choice fields + catalog lookups also offer "Other" so a value
+      // missing from the catalog or admin lists never blocks an inspection.
+      'ownershipType', 'serviceHistory', 'warrantyAvailable', 'hadAccidents',
+      'modificationDoneInterior', 'modificationDoneExterior', 'modelYear', 'engine',
+      'emiratesRegAt',
     ]) {
       _otherCtrls[key] = TextEditingController();
     }
@@ -392,7 +397,6 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
     final cfg = results[0] as Map<String, List<String>>;
     final fields = results[1] as List<CustomField>;
     setState(() {
-      _gradeVariantOptions    = cfg['gradeVariant']   ?? const [];
       _cylinderSizeOptions    = cfg['cylinderSize']   ?? const [];
       _transmissionOptions    = cfg['transmission']   ?? const [];
       _fuelTypeOptions        = cfg['fuelType']       ?? const [];
@@ -429,7 +433,51 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         for (final k in cfg.keys) k: dropdownConfigService.isActive(k),
       };
       _fieldActiveLoaded = true;
+
+      // Most common values preselected; a saved draft's values win.
+      _setDefault(specsCtrl, _specsOptions, 'GCC');
+      _setDefault(fuelTypeCtrl, _fuelTypeOptions, 'Petrol');
+      _setDefault(transmissionCtrl, _transmissionOptions, 'Automatic');
     });
+  }
+
+  /// Fills an empty [ctrl] with [value], if the admin still offers that option.
+  void _setDefault(TextEditingController ctrl, List<String> options, String value) {
+    if (ctrl.text.trim().isNotEmpty) return;
+    for (final o in options) {
+      if (o.trim().toLowerCase() == value.toLowerCase()) {
+        ctrl.text = o;
+        return;
+      }
+    }
+  }
+
+  static const String _kNotApplicable = 'Not Applicable';
+
+  bool get _noServiceHistory {
+    final v = (serviceHistory ?? '').trim().toLowerCase();
+    return v == 'not available' || v == 'no';
+  }
+
+  bool get _noWarranty {
+    final v = (warrantyAvailable ?? '').trim().toLowerCase();
+    return v == 'no' || v == 'not available';
+  }
+
+  /// Keeps the fields that depend on Service History / Warranty Available in
+  /// step: "Not Applicable" when there is none, cleared again when there is.
+  void _syncServiceWarrantyFields() {
+    void sync(TextEditingController ctrl, bool notApplicable) {
+      if (notApplicable) {
+        ctrl.text = _kNotApplicable;
+      } else if (ctrl.text == _kNotApplicable) {
+        ctrl.clear();
+      }
+    }
+
+    sync(servicedWithCtrl, _noServiceHistory);
+    sync(lastServiceDateCtrl, _noServiceHistory);
+    sync(warrantyEndsInCtrl, _noWarranty);
   }
 
   /// Loads the live, admin-configurable grading scale. If this fails (or
@@ -452,25 +500,40 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
   /// The vehicle details the inspector entered, in Vehicle Specs row shape,
   /// sent when make/model came from "OTHER" so the backend can create a
   /// PENDING Vehicle Specs entry for the admin to review, edit and approve.
+  /// The car isn't fully in the catalog: make/model typed via "OTHER", or a
+  /// catalog car whose Variant or Engine was set to "Other". The details are
+  /// then sent so the backend adds a PENDING Vehicle Specs entry for review.
+  bool get _isMissingFromCatalog =>
+      _makeIsOther || _modelIsOther || gradeVariantCtrl.text.trim() == 'Other' || _engineIsOther;
+
   Map<String, dynamic> _buildVehicleSpecSuggestion() {
     final capacity = engineCapacityCtrl.text.trim();
+    final otherEngine = _engineIsOther ? (_otherCtrls['engine']?.text.trim() ?? '') : '';
     // Engine Capacity is usually "5200 CC" (from Engine_CC) — keep the number.
     final cc = RegExp(r'(\d{3,5})\s*CC', caseSensitive: false).firstMatch(capacity);
     final drive = _resolveCtrl(driveTrainCtrl, 'driveTrain');
     return {
       'make': makeCtrl.text.trim(),
       'model': modelCtrl.text.trim(),
-      'subVariant': _resolveCtrl(gradeVariantCtrl, 'gradeVariant'),
-      'engineDisplay': capacity,
+      'variant': _resolveCtrl(gradeVariantCtrl, 'gradeVariant'),
+      'engineDisplay': otherEngine.isNotEmpty ? otherEngine : (_manualEngine ?? capacity),
       if (cc != null) 'engineCc': int.parse(cc.group(1)!),
       'cylinders': int.tryParse(_resolveCtrl(cylinderSizeCtrl, 'cylinderSize')),
       'fuelType': _resolveCtrl(fuelTypeCtrl, 'fuelType'),
       'driveTypes': drive.isEmpty ? <String>[] : [drive],
       'bodyType': _resolveCtrl(bodyTypeCtrl, 'bodyType'),
-      'specs': _specsIsOther ? specsOtherCtrl.text.trim() : specsCtrl.text.trim(),
+      // No 'specs': the catalog column is brand origin, which the inspector
+      // doesn't enter — the admin fills it in when reviewing.
       'source': 'inspection',
       'inspectionRequestId': widget.requestId,
     };
+  }
+
+  /// Like [_resolveCtrl] for fields stored as a plain String? (e.g. Service
+  /// History): "Other" becomes the text typed in its Other box.
+  String? _resolveValue(String? value, String key) {
+    if ((value ?? '').trim() == 'Other') return _otherCtrls[key]?.text.trim() ?? '';
+    return value;
   }
 
   String _resolveCtrl(TextEditingController ctrl, String key) {
@@ -847,6 +910,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         _otherCtrls['gradeVariant']?.text = (d['gradeVariantOther'] ?? '').toString().trim();
         engineCapacityCtrl.text = (d['engineCapacity'] ?? engineCapacityCtrl.text).toString().trim();
         modelYearCtrl.text = (d['modelYear'] ?? modelYearCtrl.text).toString().trim();
+        _otherCtrls['modelYear']?.text = (d['modelYearOther'] ?? '').toString().trim();
         cylinderSizeCtrl.text = (d['cylinderSize'] ?? cylinderSizeCtrl.text).toString().trim();
         _otherCtrls['cylinderSize']?.text = (d['cylinderSizeOther'] ?? '').toString().trim();
         transmissionCtrl.text = (d['transmission'] ?? transmissionCtrl.text).toString().trim();
@@ -865,6 +929,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         odometerCtrl.text = (d['odometerReading'] ?? odometerCtrl.text).toString().trim();
         registrationNoCtrl.text = (d['registrationNo'] ?? registrationNoCtrl.text).toString().trim();
         emiratesRegAtCtrl.text = (d['emiratesRegAt'] ?? emiratesRegAtCtrl.text).toString().trim();
+        _otherCtrls['emiratesRegAt']?.text = (d['emiratesRegAtOther'] ?? '').toString().trim();
 
         final rawChassis = (d['chassisNo'] ?? '').toString().trim();
         final rawChassisPhoto = (d['chassisPhotoUrl'] ?? '').toString().trim();
@@ -882,6 +947,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         }
 
         ownershipTypeCtrl.text = (d['ownershipType'] ?? ownershipTypeCtrl.text).toString().trim();
+        _otherCtrls['ownershipType']?.text = (d['ownershipTypeOther'] ?? '').toString().trim();
         for (final f in _customFields.where((f) => f.section == 'vehicle_details')) {
           _restoreCustomField(f, d);
         }
@@ -889,12 +955,16 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
 
       case 'service_warranty_overview':
         serviceHistory = (d['serviceHistory'] ?? serviceHistory)?.toString();
+        _otherCtrls['serviceHistory']?.text = (d['serviceHistoryOther'] ?? '').toString().trim();
         servicedWithCtrl.text = (d['servicedWith'] ?? servicedWithCtrl.text).toString().trim();
         _otherCtrls['servicedWith']?.text = (d['servicedWithOther'] ?? '').toString().trim();
         lastServiceDateCtrl.text = (d['lastServiceDate'] ?? lastServiceDateCtrl.text).toString().trim();
         warrantyAvailable = (d['warrantyAvailable'] ?? warrantyAvailable)?.toString();
+        _otherCtrls['warrantyAvailable']?.text = (d['warrantyAvailableOther'] ?? '').toString().trim();
         warrantyEndsInCtrl.text = (d['warrantyEndsIn'] ?? warrantyEndsInCtrl.text).toString().trim();
+        _syncServiceWarrantyFields();
         hadAccidents = (d['hadAccidents'] ?? hadAccidents)?.toString();
+        _otherCtrls['hadAccidents']?.text = (d['hadAccidentsOther'] ?? '').toString().trim();
         for (final f in _customFields.where((f) => f.section == 'service_warranty')) {
           _restoreCustomField(f, d);
         }
@@ -910,6 +980,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         numberOfKeysCtrl.text = (d['numberOfKeys'] ?? numberOfKeysCtrl.text).toString().trim();
         _otherCtrls['numberOfKeys']?.text = (d['numberOfKeysOther'] ?? '').toString().trim();
         interiorModificationDone = (d['modificationDone'] ?? interiorModificationDone)?.toString();
+        _otherCtrls['modificationDoneInterior']?.text = (d['modificationDoneOther'] ?? '').toString().trim();
         for (final f in _customFields.where((f) => f.section == 'interior_details')) {
           _restoreCustomField(f, d);
         }
@@ -931,6 +1002,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         _wheelType = (d['wheelType'] ?? _wheelType)?.toString();
         wheelTypeOtherCtrl.text = (d['wheelTypeOther'] ?? wheelTypeOtherCtrl.text).toString().trim();
         exteriorModificationDone = (d['modificationDone'] ?? exteriorModificationDone)?.toString();
+        _otherCtrls['modificationDoneExterior']?.text = (d['modificationDoneOther'] ?? '').toString().trim();
         for (final f in _customFields.where((f) => f.section == 'exterior_details')) {
           _restoreCustomField(f, d);
         }
@@ -1088,6 +1160,8 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       _vehicleSpecRows = [];
       selectedVariant = null;
       selectedEngineSpec = null;
+      _manualEngine = null;
+      _engineIsOther = false;
     });
 
     try {
@@ -1119,6 +1193,8 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       _vehicleSpecRows = [];
       selectedVariant = null;
       selectedEngineSpec = null;
+      _manualEngine = null;
+      _engineIsOther = false;
       loadingModels = false;
     });
   }
@@ -1139,6 +1215,8 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       _vehicleSpecRows = [];
       selectedVariant = null;
       selectedEngineSpec = null;
+      _manualEngine = null;
+      _engineIsOther = false;
     });
 
     try {
@@ -1149,7 +1227,22 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
           ? catalog.specsFor(make, model)
           : await inspectionRequestsService.getVehicleSpecs(make: make, model: model);
       if (!mounted) return;
-      setState(() => _vehicleSpecRows = rows);
+      setState(() {
+        _vehicleSpecRows = rows;
+        // Draft restore: re-select the saved variant in the dropdown (no
+        // auto-fill, so other restored values stay as saved).
+        final saved = gradeVariantCtrl.text.trim().toUpperCase();
+        if (selectedVariant == null && saved == 'OTHER') {
+          selectedVariant = 'Other'; // typed variant restored into its Other box
+        } else if (selectedVariant == null && saved.isNotEmpty) {
+          for (final v in _variantOptions) {
+            if (v.toUpperCase() == saved) {
+              selectedVariant = v;
+              break;
+            }
+          }
+        }
+      });
     } catch (_) {
       // Should not happen (service already catches), but never let a catalog
       // lookup failure block or crash the rest of the wizard.
@@ -1174,7 +1267,13 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       final t = v.trim();
       if (t.isNotEmpty) byKey.putIfAbsent(t.toUpperCase(), () => t);
     }
-    return byKey.values.toList()..sort((a, b) => a.toUpperCase().compareTo(b.toUpperCase()));
+    // Numbers (e.g. cylinders) sort numerically: 3, 4, 6, 8, 10, 12.
+    return byKey.values.toList()
+      ..sort((a, b) {
+        final na = num.tryParse(a), nb = num.tryParse(b);
+        if (na != null && nb != null) return na.compareTo(nb);
+        return a.toUpperCase().compareTo(b.toUpperCase());
+      });
   }
 
   /// Catalog rows (= engine options) matching the currently selected variant.
@@ -1192,10 +1291,64 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
     final sel = selectedEngineSpec;
     if (sel == null) return null;
     final key = _up(_engineDisplayOf(sel));
-    for (final o in _engineOptions) {
+    for (final o in _engineDropdownOptions) {
       if (o.toUpperCase() == key) return o;
     }
     return null;
+  }
+
+  /// Rows the always-visible Engine dropdown draws from:
+  ///  - "OTHER" make/model → the make's rows, or the whole catalog;
+  ///  - catalog car with a catalog variant → that variant's rows;
+  ///  - catalog car, no variant yet (or variant "Other") → the model's rows.
+  List<Map<String, dynamic>> get _engineSourceRows {
+    if (_isManualVehicle) return _optionSourceRows;
+    final ofVariant = _engineRowsForSelectedVariant;
+    return ofVariant.isNotEmpty ? ofVariant : _vehicleSpecRows;
+  }
+
+  List<String> get _engineDropdownOptions => _uniqueSorted(_engineSourceRows.map(_engineDisplayOf));
+
+  /// Engine picked for an "OTHER" car (no catalog row to auto-fill from).
+  String? _manualEngine;
+
+  /// Engine Capacity text for a catalog row: Engine_CC ("5200 CC"), else
+  /// Engine_Display; same uppercase / 12-char rules as the typed field.
+  String _capacityFromRow(Map<String, dynamic> row) {
+    final cc = (row['engineCc'] ?? '').toString().trim();
+    final capacity = (cc.isNotEmpty && cc != '0') ? '$cc CC' : _engineDisplayOf(row).toUpperCase();
+    return capacity.length > 12 ? capacity.substring(0, 12).trim() : capacity;
+  }
+
+  void _onEngineDropdownChanged(String? v) {
+    if (v == null) return;
+    if (v == 'Other') {
+      setState(() {
+        _engineIsOther = true;
+        _manualEngine = null;
+        selectedEngineSpec = null;
+      });
+      return;
+    }
+    if (_isManualVehicle) {
+      // Rows belong to other cars, so only Engine Capacity is filled (from a
+      // catalog row with this engine) — nothing else is auto-filled.
+      final row = _engineSourceRows.firstWhere(
+        (r) => _up(_engineDisplayOf(r)) == _up(v),
+        orElse: () => const <String, dynamic>{},
+      );
+      setState(() {
+        _engineIsOther = false;
+        _manualEngine = v;
+        if (row.isNotEmpty) {
+          final capacity = _capacityFromRow(row);
+          if (capacity.isNotEmpty) engineCapacityCtrl.text = capacity;
+        }
+      });
+      return;
+    }
+    setState(() => _engineIsOther = false);
+    _onEngineSelected(v);
   }
 
   /// Every catalog row consistent with what's picked so far:
@@ -1225,22 +1378,43 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
   /// All drive trains applicable to the current selection, or null when the
   /// catalog has none (→ the admin-configured list is used).
   List<String>? get _catalogDriveTrainOptions {
-    final list = _uniqueSorted(_applicableSpecRows.expand(_driveTypesOf));
+    final list = _uniqueSorted(_optionSourceRows.expand(_driveTypesOf));
     return list.isEmpty ? null : list;
   }
+
+  /// Make and/or model typed via "OTHER" — no catalog row matches the car.
+  bool get _isManualVehicle => _makeIsOther || _modelIsOther;
+
+  /// Catalog rows the dropdown options come from. Normally the rows matching
+  /// the selection (make/model → variant → engine). For an "OTHER" car there
+  /// are none, so offer every unique value instead: from the selected make's
+  /// rows when only the model is "OTHER", else from the whole catalog.
+  List<Map<String, dynamic>> get _optionSourceRows {
+    if (!_isManualVehicle) return _applicableSpecRows;
+    final all = _catalog?.rows ?? const <Map<String, dynamic>>[];
+    final make = _up(selectedMake);
+    if (!_makeIsOther && make.isNotEmpty) {
+      final ofMake = all.where((r) => _up(r['make']) == make).toList();
+      if (ofMake.isNotEmpty) return ofMake;
+    }
+    return all;
+  }
+
+  /// Variant choices for an "OTHER" car (see [_optionSourceRows]).
+  List<String> get _manualVariantOptions =>
+      _uniqueSorted(_optionSourceRows.map((r) => (r['variant'] ?? '').toString()));
 
   /// ONE RULE for every catalog-backed dropdown (Grade / Variant, Cylinder
-  /// Size, Fuel Type, Drive Train, Body Type, Specs): its options are the
+  /// Size, Fuel Type, Drive Train, Body Type — not Specs, whose catalog
+  /// column is brand origin, not market spec): its options are the
   /// catalog's values for the current selection when the catalog has any,
-  /// otherwise the admin-configured list. Never a mix of both.
+  /// otherwise the admin-configured list. Never a mix of both. For an
+  /// "OTHER" make/model the "current selection" is the make's rows (or the
+  /// whole catalog) — see [_optionSourceRows].
   List<String>? _catalogOptions(String column) {
-    final list = _uniqueSorted(_applicableSpecRows.map((r) => (r[column] ?? '').toString()));
+    final list = _uniqueSorted(_optionSourceRows.map((r) => (r[column] ?? '').toString()));
     return list.isEmpty ? null : list;
   }
-
-  /// Sub-variants (grades) applicable to the current selection, or null when
-  /// the catalog has none (→ the admin-configured Grade / Variant list).
-  List<String>? get _catalogGradeOptions => _catalogOptions('subVariant');
 
   String _engineDisplayOf(Map<String, dynamic> row) =>
       (row['engineDisplay'] ?? '').toString().trim();
@@ -1261,6 +1435,11 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
     setState(() {
       selectedVariant = variant;
       selectedEngineSpec = null;
+      _manualEngine = null;
+      _engineIsOther = false;
+      // The picked Variant is what gets saved (as "gradeVariant").
+      gradeVariantCtrl.text = variant ?? '';
+      _otherCtrls['gradeVariant']?.text = '';
     });
     if (variant == null) return;
 
@@ -1274,7 +1453,8 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
 
   void _onEngineSelected(String? engineDisplay) {
     if (engineDisplay == null) return;
-    final row = _engineRowsForSelectedVariant.firstWhere(
+    // Variant's rows when one is picked, else the model's rows.
+    final row = _engineSourceRows.firstWhere(
       (r) => _up(_engineDisplayOf(r)) == _up(engineDisplay),
       orElse: () => const <String, dynamic>{},
     );
@@ -1293,11 +1473,8 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       // Engine Capacity — the field saved on the report — gets Engine_CC
       // ("5200 CC"), falling back to Engine_Display when the row has no CC.
       // Same uppercase / 12-char rules the field enforces when typed.
-      final cc = (row['engineCc'] ?? '').toString().trim();
-      final capacity = (cc.isNotEmpty && cc != '0') ? '$cc CC' : _engineDisplayOf(row).toUpperCase();
-      if (capacity.isNotEmpty) {
-        engineCapacityCtrl.text = capacity.length > 12 ? capacity.substring(0, 12).trim() : capacity;
-      }
+      final capacity = _capacityFromRow(row);
+      if (capacity.isNotEmpty) engineCapacityCtrl.text = capacity;
 
       final cylinders = row['cylinders'];
       if (cylinders != null && cylinders.toString().trim().isNotEmpty) {
@@ -1313,10 +1490,10 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         fuelTypeCtrl.text = match;
       }
 
-      // Drive Train / Grade options are derived from every catalog row that
-      // matches the current selection (_catalogDriveTrainOptions /
-      // _catalogGradeOptions). Prefill when exactly one applies; otherwise
-      // keep the current value only if it's still a valid option.
+      // Drive Train options are derived from every catalog row that matches
+      // the current selection (_catalogDriveTrainOptions). Prefill when
+      // exactly one applies; otherwise keep the current value only if it's
+      // still a valid option.
       final drives = _catalogDriveTrainOptions;
       if (drives != null) {
         if (drives.length == 1) {
@@ -1326,11 +1503,6 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
           driveTrainCtrl.text = '';
           _otherCtrls['driveTrain']?.text = '';
         }
-      }
-      final grades = _catalogGradeOptions;
-      if (grades != null && grades.length == 1) {
-        gradeVariantCtrl.text = grades.first;
-        _otherCtrls['gradeVariant']?.text = '';
       }
 
       final bodyType = (row['bodyType'] ?? '').toString().trim();
@@ -1342,16 +1514,9 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         bodyTypeCtrl.text = match;
       }
 
-      final specs = (row['specs'] ?? '').toString().trim();
-      if (specs.isNotEmpty) {
-        final match = _specsOptions.firstWhere(
-          (o) => o.toLowerCase() == specs.toLowerCase(),
-          orElse: () => specs,
-        );
-        specsCtrl.text = match;
-        _specsIsOther = specsCtrl.text == 'OTHER';
-        if (!_specsIsOther) specsOtherCtrl.clear();
-      }
+      // Specs is NOT auto-filled: the catalog's "specs" column holds the
+      // brand origin from the CSV (e.g. JAPANESE), not the car's market spec
+      // (GCC, AMERICAN…). The inspector picks it from the admin dropdown.
     });
   }
 
@@ -1521,6 +1686,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         'gradeVariantOther': _otherCtrls['gradeVariant']?.text.trim() ?? '',
         'engineCapacity': engineCapacityCtrl.text.trim(),
         'modelYear': modelYearCtrl.text.trim(),
+        'modelYearOther': _otherCtrls['modelYear']?.text.trim() ?? '',
         'cylinderSize': cylinderSizeCtrl.text.trim(),
         'cylinderSizeOther': _otherCtrls['cylinderSize']?.text.trim() ?? '',
         'transmission': transmissionCtrl.text.trim(),
@@ -1536,9 +1702,11 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         'odometerReading': odometerCtrl.text.trim(),
         'registrationNo': registrationNoCtrl.text.trim(),
         'emiratesRegAt': emiratesRegAtCtrl.text.trim(),
+        'emiratesRegAtOther': _otherCtrls['emiratesRegAt']?.text.trim() ?? '',
         'chassisNo': chassisNoCtrl.text.trim(),
         'chassisPhotoUrl': _chassisNoPhotoUrl ?? '',
         'ownershipType': ownershipTypeCtrl.text.trim(),
+        'ownershipTypeOther': _otherCtrls['ownershipType']?.text.trim() ?? '',
       };
       for (final f in _customFields.where((f) => f.section == 'vehicle_details')) {
         data[f.payloadKey] = _resolveCustomField(f);
@@ -1549,12 +1717,15 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
     if (index == 1) {
       final data = <String, dynamic>{
         'serviceHistory': serviceHistory,
+        'serviceHistoryOther': _otherCtrls['serviceHistory']?.text.trim() ?? '',
         'servicedWith': servicedWithCtrl.text.trim(),
         'servicedWithOther': _otherCtrls['servicedWith']?.text.trim() ?? '',
         'lastServiceDate': lastServiceDateCtrl.text.trim(),
         'warrantyAvailable': warrantyAvailable,
+        'warrantyAvailableOther': _otherCtrls['warrantyAvailable']?.text.trim() ?? '',
         'warrantyEndsIn': warrantyEndsInCtrl.text.trim(),
         'hadAccidents': hadAccidents,
+        'hadAccidentsOther': _otherCtrls['hadAccidents']?.text.trim() ?? '',
       };
       for (final f in _customFields.where((f) => f.section == 'service_warranty')) {
         data[f.payloadKey] = _resolveCustomField(f);
@@ -1573,6 +1744,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         'numberOfKeys': numberOfKeysCtrl.text.trim(),
         'numberOfKeysOther': _otherCtrls['numberOfKeys']?.text.trim() ?? '',
         'modificationDone': interiorModificationDone,
+        'modificationDoneOther': _otherCtrls['modificationDoneInterior']?.text.trim() ?? '',
       };
       for (final f in _customFields.where((f) => f.section == 'interior_details')) {
         data[f.payloadKey] = _resolveCustomField(f);
@@ -1590,6 +1762,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         'wheelSizeOther': _wheelSizeIsOther ? wheelSizeOtherCtrl.text.trim() : '',
         'wheelType': _wheelType == 'Other' ? wheelTypeOtherCtrl.text.trim() : (_wheelType ?? ''),
         'modificationDone': exteriorModificationDone,
+        'modificationDoneOther': _otherCtrls['modificationDoneExterior']?.text.trim() ?? '',
       };
       for (final f in _customFields.where((f) => f.section == 'exterior_details')) {
         data[f.payloadKey] = _resolveCustomField(f);
@@ -1693,17 +1866,8 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
     return null;
   }
 
-  String? _yearValidator(String? v) {
-    final r = _req(v, msg: 'Model Year is required');
-    if (r != null) return r;
-    final year = int.tryParse(v!.trim());
-    if (year == null) return 'Model Year must be a number';
-    final now = DateTime.now().year;
-    if (year < 1980 || year > now + 1) {
-      return 'Enter a valid year (1980 - ${now + 1})';
-    }
-    return null;
-  }
+  /// Model Year dropdown choices: 1970–2050, newest first.
+  static final List<String> _modelYearOptions = [for (var y = 2050; y >= 1970; y--) '$y'];
 
   String? _numberValidator(String? v, {required String fieldName, int max = 12}) {
     final r = _req(v, msg: '$fieldName is required');
@@ -1716,11 +1880,6 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
 
   List<TextInputFormatter> _digitsFormatters({int max = 12}) => [
         LengthLimitingTextInputFormatter(max),
-        FilteringTextInputFormatter.digitsOnly,
-      ];
-
-  List<TextInputFormatter> _yearFormatters() => [
-        LengthLimitingTextInputFormatter(4),
         FilteringTextInputFormatter.digitsOnly,
       ];
 
@@ -1927,6 +2086,13 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
                           _modelIsOther = true;
                           otherModelCtrl.text = '';
                           modelCtrl.text = '';
+                          // Manual entry — drop the previous car's catalog
+                          // rows (same as choosing "OTHER" for Model).
+                          _vehicleSpecRows = [];
+                          selectedVariant = null;
+                          selectedEngineSpec = null;
+                          _manualEngine = null;
+                          _engineIsOther = false;
                         });
                         return;
                       }
@@ -1989,6 +2155,8 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
                           _vehicleSpecRows = [];
                           selectedVariant = null;
                           selectedEngineSpec = null;
+                          _manualEngine = null;
+                          _engineIsOther = false;
                         });
                         return;
                       }
@@ -2047,44 +2215,66 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
               ),
             ],
 
+            // Variant is the saved "gradeVariant" value (report: "Grade /
+            // Variant"):
+            //  - car in the catalog → its variants (dropdown further below);
+            //  - "OTHER" make/model → every unique catalog variant (from that
+            //    make if known), plus "Other" for one not in the catalog;
+            //  - catalog unavailable → typed in.
+            if (_isManualVehicle && _manualVariantOptions.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              _dropWithOther(
+                label: 'Variant',
+                value: gradeVariantCtrl.text.isEmpty ? null : gradeVariantCtrl.text,
+                options: _optionsWithValue(_manualVariantOptions, gradeVariantCtrl.text),
+                icon: Icons.category_outlined,
+                hint: 'Select variant (from catalog)',
+                otherCtrl: _otherCtrls['gradeVariant']!,
+                validator: (v) => v == null ? 'Variant is required' : null,
+                onChanged: (v) => setState(() => gradeVariantCtrl.text = v ?? ''),
+              ),
+            ] else if (!_loadingVehicleSpecs && _vehicleSpecRows.isEmpty) ...[
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: gradeVariantCtrl,
+                autovalidateMode: AutovalidateMode.onUserInteraction,
+                inputFormatters: [LengthLimitingTextInputFormatter(40), _upper],
+                decoration: _dec(label: 'Variant', hint: 'e.g. XLE', icon: Icons.category_outlined),
+                validator: (v) => _alphaNumValidator(v, fieldName: 'Variant', min: 1),
+              ),
+            ],
+
             if (!_loadingVehicleSpecs && _vehicleSpecRows.isNotEmpty) ...[
               const SizedBox(height: 12),
-              _dropField(
+              _dropWithOther(
                 label: 'Variant',
                 value: selectedVariant,
                 options: _variantOptions,
+                otherCtrl: _otherCtrls['gradeVariant']!,
                 icon: Icons.category_outlined,
                 hint: 'Select variant',
+                validator: (v) => v == null ? 'Variant is required' : null,
                 onChanged: _onVariantSelected,
               ),
 
-              if (selectedVariant != null && _engineRowsForSelectedVariant.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                _dropField(
-                  label: 'Engine',
-                  value: _selectedEngineOption,
-                  options: _engineOptions,
-                  icon: Icons.settings_input_component_outlined,
-                  hint: 'Select engine',
-                  onChanged: _onEngineSelected,
-                ),
-              ],
             ],
 
-            if (_isActive('gradeVariant')) ...[
+            // Engine — always shown (catalog lookup, not saved itself):
+            //  - catalog car → that variant's engines (or the model's, before
+            //    a variant is picked); picking one auto-fills the specs;
+            //  - "OTHER" make/model → every unique catalog engine (that make's
+            //    only, if the make is known); fills Engine Capacity only;
+            //  - "Other" → typed; goes to the admin's pending Vehicle Specs entry.
+            if (!_loadingVehicleSpecs && _engineDropdownOptions.isNotEmpty) ...[
               const SizedBox(height: 12),
               _dropWithOther(
-                label: 'Grade / Variant',
-                value: gradeVariantCtrl.text.isEmpty ? null : gradeVariantCtrl.text,
-                // Catalog sub-variants for the selected car when available
-                // (so e.g. an Audi isn't offered Toyota grades), otherwise
-                // the admin-configured list.
-                options: _optionsWithValue(_catalogGradeOptions ?? _gradeVariantOptions, gradeVariantCtrl.text),
-                icon: Icons.badge_outlined,
-                hint: _catalogGradeOptions != null ? 'Select grade / variant (from catalog)' : 'Select grade / variant',
-                otherCtrl: _otherCtrls['gradeVariant']!,
-                validator: (v) => v == null ? 'Grade / Variant is required' : null,
-                onChanged: (v) => setState(() => gradeVariantCtrl.text = v ?? ''),
+                label: 'Engine',
+                value: _engineIsOther ? 'Other' : (_isManualVehicle ? _manualEngine : _selectedEngineOption),
+                options: _engineDropdownOptions,
+                otherCtrl: _otherCtrls['engine']!,
+                icon: Icons.settings_input_component_outlined,
+                hint: 'Select engine',
+                onChanged: _onEngineDropdownChanged,
               ),
             ],
 
@@ -2102,13 +2292,17 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
                   decoration: _dec(label: 'Engine Capacity', hint: 'e.g. 2000 CC', icon: Icons.speed_outlined),
                   validator: (v) => _alphaNumValidator(v, fieldName: 'Engine Capacity', min: 1),
                 ),
-                TextFormField(
-                  controller: modelYearCtrl,
-                  autovalidateMode: AutovalidateMode.onUserInteraction,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: _yearFormatters(),
-                  decoration: _dec(label: 'Model Year', hint: '2020', icon: Icons.calendar_today_outlined),
-                  validator: _yearValidator,
+                _dropWithOther(
+                  label: 'Model Year',
+                  value: modelYearCtrl.text.trim().isEmpty ? null : modelYearCtrl.text.trim(),
+                  // Keeps an older saved draft value visible even if it's
+                  // outside 1970–2050.
+                  options: _optionsWithValue(_modelYearOptions, modelYearCtrl.text),
+                  otherCtrl: _otherCtrls['modelYear']!,
+                  icon: Icons.calendar_today_outlined,
+                  hint: 'Select year',
+                  validator: (v) => v == null ? 'Model Year is required' : null,
+                  onChanged: (v) => setState(() => modelYearCtrl.text = v ?? ''),
                 ),
               ],
             ),
@@ -2206,9 +2400,11 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
               _dropField(
                 label: 'Specs',
                 value: specsCtrl.text.isEmpty ? null : specsCtrl.text,
-                options: _optionsWithValue([...(_catalogOptions('specs') ?? _specsOptions), 'OTHER'], specsCtrl.text),
+                // Admin-configured list only — never the catalog (its "specs"
+                // column is brand origin, not market spec).
+                options: _optionsWithValue([..._specsOptions, 'OTHER'], specsCtrl.text),
                 icon: Icons.public_outlined,
-                hint: _catalogOptions('specs') != null ? 'Select specs (from catalog)' : 'Select specs',
+                hint: 'Select specs',
                 validator: (v) => v == null ? 'Specs is required' : null,
                 onChanged: (v) {
                   setState(() {
@@ -2263,10 +2459,11 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
                 // Emirates & Areas, active only). Free text only if that list
                 // couldn't be loaded, so the inspector is never blocked.
                 if (_emirateNames.isNotEmpty)
-                  _dropField(
+                  _dropWithOther(
                     label: 'Emirates Registered At',
                     value: emiratesRegAtCtrl.text.isEmpty ? null : emiratesRegAtCtrl.text,
                     options: _optionsWithValue(_emirateNames, emiratesRegAtCtrl.text),
+                    otherCtrl: _otherCtrls['emiratesRegAt']!,
                     icon: Icons.location_city_outlined,
                     hint: 'Select emirate',
                     validator: (v) => v == null ? 'Emirates Registered At is required' : null,
@@ -2387,10 +2584,11 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
 
             const SizedBox(height: 12),
 
-            _dropField(
+            _dropWithOther(
               label: 'Ownership Type',
               value: ownershipTypeCtrl.text.isEmpty ? null : ownershipTypeCtrl.text,
-              options: _ownershipTypeOptions,
+              options: _optionsWithValue(_ownershipTypeOptions, ownershipTypeCtrl.text),
+              otherCtrl: _otherCtrls['ownershipType']!,
               icon: Icons.person_outline,
               hint: 'Select ownership type',
               validator: (v) => v == null ? 'Ownership Type is required' : null,
@@ -2417,20 +2615,26 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
             ResponsiveRow(
               spacing: 12,
               children: [
-                _dropField(
+                _dropWithOther(
                   label: 'Service History',
                   value: serviceHistory,
-                  options: _serviceHistoryOptions,
+                  options: _optionsWithValue(_serviceHistoryOptions, serviceHistory ?? ''),
+                  otherCtrl: _otherCtrls['serviceHistory']!,
                   icon: Icons.history_outlined,
                   hint: 'Select',
                   validator: (v) => v == null ? 'Service History is required' : null,
-                  onChanged: (v) => setState(() => serviceHistory = v),
+                  onChanged: (v) => setState(() {
+                    serviceHistory = v;
+                    _syncServiceWarrantyFields();
+                  }),
                 ),
                 if (_isActive('servicedWith'))
                   _dropWithOther(
                     label: 'Serviced With',
                     value: servicedWithCtrl.text.isEmpty ? null : servicedWithCtrl.text,
-                    options: _servicedWithOptions,
+                    options: _noServiceHistory
+                        ? const [_kNotApplicable]
+                        : _optionsWithValue(_servicedWithOptions, servicedWithCtrl.text),
                     icon: Icons.build_outlined,
                     hint: 'Select',
                     otherCtrl: _otherCtrls['servicedWith']!,
@@ -2444,39 +2648,44 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
               controller: lastServiceDateCtrl,
               autovalidateMode: AutovalidateMode.onUserInteraction,
               readOnly: true,
-              onTap: _pickLastServiceDate,
+              onTap: _noServiceHistory ? null : _pickLastServiceDate,
               decoration: _dec(label: 'Last Service Date', hint: 'Select date', icon: Icons.date_range_outlined),
-              validator: (v) => _req(v, msg: 'Last Service Date is required'),
+              validator: (v) => _noServiceHistory ? null : _req(v, msg: 'Last Service Date is required'),
             ),
             const SizedBox(height: 12),
             // Warranty Available + Warranty Ends In: directly related fields.
             ResponsiveRow(
               spacing: 12,
               children: [
-                _dropField(
+                _dropWithOther(
                   label: 'Warranty Available',
                   value: warrantyAvailable,
-                  options: _warrantyAvailableOptions,
+                  options: _optionsWithValue(_warrantyAvailableOptions, warrantyAvailable ?? ''),
+                  otherCtrl: _otherCtrls['warrantyAvailable']!,
                   icon: Icons.verified_outlined,
                   hint: 'Select',
                   validator: (v) => v == null ? 'Warranty Available is required' : null,
-                  onChanged: (v) => setState(() => warrantyAvailable = v),
+                  onChanged: (v) => setState(() {
+                    warrantyAvailable = v;
+                    _syncServiceWarrantyFields();
+                  }),
                 ),
                 TextFormField(
                   controller: warrantyEndsInCtrl,
                   autovalidateMode: AutovalidateMode.onUserInteraction,
                   readOnly: true,
-                  onTap: _pickWarrantyEndsMonthYear,
+                  onTap: _noWarranty ? null : _pickWarrantyEndsMonthYear,
                   decoration: _dec(label: 'Warranty Ends In (Month/Year)', hint: 'Select month', icon: Icons.event_outlined),
-                  validator: (v) => _req(v, msg: 'Warranty Ends In is required'),
+                  validator: (v) => _noWarranty ? null : _req(v, msg: 'Warranty Ends In is required'),
                 ),
               ],
             ),
             const SizedBox(height: 12),
-            _dropField(
+            _dropWithOther(
               label: 'Had Accidents',
               value: hadAccidents,
-              options: _hadAccidentsOptions,
+              options: _optionsWithValue(_hadAccidentsOptions, hadAccidents ?? ''),
+              otherCtrl: _otherCtrls['hadAccidents']!,
               icon: Icons.report_problem_outlined,
               hint: 'Select',
               validator: (v) => v == null ? 'Had Accidents is required' : null,
@@ -2563,10 +2772,11 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
             if (_isActive('upholstery') || _isActive('numberOfKeys')) const SizedBox(height: 12),
 
             const SizedBox(height: 12),
-            _dropField(
+            _dropWithOther(
               label: 'Modification Done',
               value: interiorModificationDone,
-              options: _modificationDoneInteriorOptions,
+              options: _optionsWithValue(_modificationDoneInteriorOptions, interiorModificationDone ?? ''),
+              otherCtrl: _otherCtrls['modificationDoneInterior']!,
               icon: Icons.construction_outlined,
               hint: 'Select',
               validator: (v) => v == null ? 'Modification Done is required' : null,
@@ -2670,10 +2880,11 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
               const SizedBox(height: 12),
             ],
             const SizedBox(height: 12),
-            _dropField(
+            _dropWithOther(
               label: 'Modification Done',
               value: exteriorModificationDone,
-              options: _modificationDoneExteriorOptions,
+              options: _optionsWithValue(_modificationDoneExteriorOptions, exteriorModificationDone ?? ''),
+              otherCtrl: _otherCtrls['modificationDoneExterior']!,
               icon: Icons.construction_outlined,
               hint: 'Select',
               validator: (v) => v == null ? 'Modification Done is required' : null,
@@ -3093,7 +3304,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       'model': modelCtrl.text.trim(),
       'gradeVariant': _resolveCtrl(gradeVariantCtrl, 'gradeVariant'),
       'engineCapacity': engineCapacityCtrl.text.trim(),
-      'modelYear': modelYearCtrl.text.trim(),
+      'modelYear': _resolveCtrl(modelYearCtrl, 'modelYear'),
       'cylinderSize': _resolveCtrl(cylinderSizeCtrl, 'cylinderSize'),
       'transmission': _resolveCtrl(transmissionCtrl, 'transmission'),
       'fuelType': _resolveCtrl(fuelTypeCtrl, 'fuelType'),
@@ -3102,22 +3313,22 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       'specs': _specsIsOther ? specsOtherCtrl.text.trim() : specsCtrl.text.trim(),
       'odometerReading': odometerCtrl.text.trim(),
       'registrationNo': registrationNoCtrl.text.trim(),
-      'emiratesRegAt': emiratesRegAtCtrl.text.trim(),
+      'emiratesRegAt': _resolveCtrl(emiratesRegAtCtrl, 'emiratesRegAt'),
       'chassisNo': chassisNoCtrl.text.trim(),
       'chassisPhotoUrl': _chassisNoPhotoUrl ?? '',
-      'ownershipType': ownershipTypeCtrl.text.trim(),
+      'ownershipType': _resolveCtrl(ownershipTypeCtrl, 'ownershipType'),
     };
     for (final f in _customFields.where((f) => f.section == 'vehicle_details')) {
       vehicleDetails[f.payloadKey] = _resolveCustomField(f);
     }
 
     final serviceWarranty = <String, dynamic>{
-      'serviceHistory': serviceHistory,
+      'serviceHistory': _resolveValue(serviceHistory, 'serviceHistory'),
       'servicedWith': _resolveCtrl(servicedWithCtrl, 'servicedWith'),
       'lastServiceDate': lastServiceDateCtrl.text.trim(),
-      'warrantyAvailable': warrantyAvailable,
+      'warrantyAvailable': _resolveValue(warrantyAvailable, 'warrantyAvailable'),
       'warrantyEndsIn': warrantyEndsInCtrl.text.trim(),
-      'hadAccidents': hadAccidents,
+      'hadAccidents': _resolveValue(hadAccidents, 'hadAccidents'),
     };
     for (final f in _customFields.where((f) => f.section == 'service_warranty')) {
       serviceWarranty[f.payloadKey] = _resolveCustomField(f);
@@ -3128,7 +3339,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       'interiorColor': _resolveCtrl(interiorColorCtrl, 'interiorColor'),
       'upholstery': _resolveCtrl(upholsteryCtrl, 'upholstery'),
       'numberOfKeys': _resolveCtrl(numberOfKeysCtrl, 'numberOfKeys'),
-      'modificationDone': interiorModificationDone,
+      'modificationDone': _resolveValue(interiorModificationDone, 'modificationDoneInterior'),
     };
     for (final f in _customFields.where((f) => f.section == 'interior_details')) {
       interiorDetails[f.payloadKey] = _resolveCustomField(f);
@@ -3139,7 +3350,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       'doors': _resolveCtrl(doorsCtrl, 'doors'),
       'wheelSize': _wheelSizeIsOther ? wheelSizeOtherCtrl.text.trim() : wheelSizeCtrl.text.trim(),
       'wheelType': _wheelType == 'Other' ? wheelTypeOtherCtrl.text.trim() : (_wheelType ?? ''),
-      'modificationDone': exteriorModificationDone,
+      'modificationDone': _resolveValue(exteriorModificationDone, 'modificationDoneExterior'),
     };
     for (final f in _customFields.where((f) => f.section == 'exterior_details')) {
       exteriorDetails[f.payloadKey] = _resolveCustomField(f);
@@ -3233,7 +3444,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
         'types': _buildTypesPayload(),
         // Make/model typed via "OTHER": the backend adds these details as a
         // PENDING row in Vehicle Specs for the admin to review and approve.
-        if (_makeIsOther || _modelIsOther) 'vehicleSpecSuggestion': _buildVehicleSpecSuggestion(),
+        if (_isMissingFromCatalog) 'vehicleSpecSuggestion': _buildVehicleSpecSuggestion(),
       };
 
       await inspectionRequestsService.submitInspection(payload);
