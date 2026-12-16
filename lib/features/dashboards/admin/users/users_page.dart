@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../shared/app_shell.dart';
 import '../../../shared/widgets/pagination_bar.dart';
+import '../../../shared/utils/display_format.dart';
 import '../../../shared/utils/responsive.dart';
 import '../../../../models/app_user.dart';
 import '../../../../services/service_locator.dart';
@@ -227,7 +228,7 @@ class _UserCard extends StatelessWidget {
 
     Widget statusChip() {
       return Chip(
-        label: Text(status.isEmpty ? '—' : status),
+        label: Text(prettyLabel(status)),
         backgroundColor: active ? Colors.green.withOpacity(0.12) : Colors.grey.withOpacity(0.15),
         side: BorderSide(
           color: active ? Colors.green.withOpacity(0.20) : Colors.grey.withOpacity(0.20),

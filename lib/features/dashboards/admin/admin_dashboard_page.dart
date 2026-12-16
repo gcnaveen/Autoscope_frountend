@@ -498,6 +498,7 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import '../../shared/app_shell.dart';
+import '../../shared/utils/display_format.dart';
 import '../../shared/utils/responsive.dart';
 import '../../../models/admin_dashboard_data.dart';
 import '../../../services/service_locator.dart';
@@ -530,8 +531,6 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
 
   @override
   Widget build(BuildContext context) {
-    final isMobile = Responsive.isMobile(context);
-    final isTablet = Responsive.isTablet(context);
 
     return AppShell(
       title: 'Admin Dashboard',
@@ -591,15 +590,17 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
                   ),
                   const SizedBox(height: 18),
 
-                  GridView.count(
-                    // 1/2/3 columns for mobile/tablet/desktop — matches
-                    // Responsive.gridColumns exactly, so use it directly.
-                    crossAxisCount: Responsive.gridColumns(context),
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
+                  GridView(
+                    // 1/2/3 columns for mobile/tablet/desktop. A fixed tile
+                    // height, so wide screens don't get tall, empty tiles.
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: Responsive.gridColumns(context),
+                      mainAxisSpacing: 10,
+                      crossAxisSpacing: 10,
+                      mainAxisExtent: 130,
+                    ),
                     shrinkWrap: true,
                     physics: const NeverScrollableScrollPhysics(),
-                    childAspectRatio: isMobile ? 2.6 : isTablet ? 2.2 : 2.6,
                     children: [
                       _KpiActionCard(
                         kpiTitle: 'Users',
@@ -842,7 +843,7 @@ class _RecentActivityCard extends StatelessWidget {
               .map((x) => ListTile(
                     leading: const Icon(Icons.bolt),
                     title: Text(
-                      x.action.replaceAll('_', ' '),
+                      prettyLabel(x.action),
                       style: const TextStyle(fontWeight: FontWeight.w800),
                     ),
                     subtitle: Text(x.description),
@@ -880,10 +881,10 @@ class _LatestRequestsCard extends StatelessWidget {
                     foregroundColor: const Color(0xFF1E5EFF),
                     child: const Icon(Icons.directions_car),
                   ),
-                  title: Text('${r.id} • ${r.type}', style: const TextStyle(fontWeight: FontWeight.w800)),
+                  title: Text(joinParts([r.id, prettyLabel(r.type)]), style: const TextStyle(fontWeight: FontWeight.w800)),
                   subtitle: Text(r.location),
                   trailing: Chip(
-                    label: Text(r.status),
+                    label: Text(prettyLabel(r.status)),
                     backgroundColor: (r.status.toLowerCase().contains('pending'))
                         ? Colors.orange.withValues(alpha: 0.12)
                         : Colors.green.withValues(alpha: 0.12),

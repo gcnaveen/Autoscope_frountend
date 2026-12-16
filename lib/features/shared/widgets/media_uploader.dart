@@ -461,12 +461,14 @@ import 'web_camera_capture_web.dart';
 import 'web_video_capture_web.dart';
 import '../top_snackbar.dart';
 import '../utils/image_compress.dart';
+import 'video_thumb.dart';
 
 /// Safety-net cap for videos picked via "Upload from Files" — this is a
 /// client-side validation guard, not compression (video re-encoding via
 /// canvas isn't feasible), so oversized picks are rejected outright instead
 /// of silently attempting an upload that will likely fail or hang.
-const int _kMaxVideoUploadBytes = 200 * 1024 * 1024; // 200 MB
+// ignore: unused_element
+const int _kMaxVideoUploadBytes = 200 * 1024 * 1024; // 200 MB (not enforced for now)
 
 typedef UploadFn = Future<String> Function({
   required Uint8List bytes,
@@ -741,14 +743,8 @@ class _MediaUploaderState extends State<MediaUploader> {
         if (isVideo && !widget.allowUploadVideo) continue;
         if (!isVideo && !widget.allowUploadPhoto) continue;
 
-        // Client-side safety net: reject oversized videos up front rather
-        // than attempting an upload that will likely fail or hang. Videos
-        // are never compressed (canvas re-encoding isn't feasible for
-        // video), so this is a hard size cap, not a resize.
-        if (isVideo && f.size > _kMaxVideoUploadBytes) {
-          _toast('Video is too large (max 200MB). Please choose a shorter clip.');
-          continue;
-        }
+        // No video size cap for now (was 200 MB). Restore with
+        // _kMaxVideoUploadBytes if large uploads cause problems.
 
         setState(() => _status = 'Uploading ${i + 1}/${files.length}...');
 
@@ -906,12 +902,7 @@ class _MediaUploaderState extends State<MediaUploader> {
                     children: [
                       ClipRRect(
                         borderRadius: BorderRadius.circular(12),
-                        child: Container(
-                          width: 96,
-                          height: 72,
-                          color: Colors.black12,
-                          child: const Center(child: Icon(Icons.play_circle_outline, size: 30)),
-                        ),
+                        child: VideoThumb(url: _videos[i], width: 96, height: 72, iconSize: 26),
                       ),
                       Positioned(
                         right: -10,

@@ -339,6 +339,7 @@ GoRouter buildRouter() {
         builder: (context, state) => InspectionReportPage(
           inspectionId: state.pathParameters['inspectionId']!,
           requestId: state.uri.queryParameters['requestId'],
+          allowPending: true,
         ),
       ),
 
@@ -353,7 +354,7 @@ GoRouter buildRouter() {
         path: '/dashboard/inspector/requests/:id/start',
         builder: (c, s) {
           final id = s.pathParameters['id'] ?? '';
-          return StartInspectionPage(requestId: id);
+          return StartInspectionPage(requestId: id, editMode: s.uri.queryParameters['edit'] == '1');
         },
       ),
       GoRoute(
@@ -367,7 +368,7 @@ GoRouter buildRouter() {
         path: '/dashboard/inspector/requests/:id/start',
         builder: (c, s) {
           final id = s.pathParameters['id'] ?? '';
-          return StartInspectionPage(requestId: id);
+          return StartInspectionPage(requestId: id, editMode: s.uri.queryParameters['edit'] == '1');
         },
       ),
 

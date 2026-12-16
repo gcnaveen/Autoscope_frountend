@@ -50,7 +50,11 @@ class UpperCaseTextFormatter extends TextInputFormatter {
 
 class StartInspectionPage extends StatefulWidget {
   final String requestId; // inspection-request _id
-  const StartInspectionPage({super.key, required this.requestId});
+  /// Editing an inspection that was already submitted and awaits admin
+  /// approval: answers come from the saved draft, and the status is left as it
+  /// is (no "start" call) until the inspector resubmits.
+  final bool editMode;
+  const StartInspectionPage({super.key, required this.requestId, this.editMode = false});
 
   @override
   State<StartInspectionPage> createState() => _StartInspectionPageState();
@@ -794,8 +798,15 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       await _fetchSectionProgress();
       _applyProgressIfReady(); // will apply only if template already loaded
 
-      // 2) Call startInspection (keep it; backend might need it)
-      await inspectionRequestsService.startInspection(widget.requestId);
+      if (widget.editMode && _progressSnapshot == null) {
+        _snack('Your submitted answers could not be loaded. Please check each section before resubmitting.', 'warning');
+      }
+
+      // 2) Call startInspection (keep it; backend might need it). Not when
+      // editing a submitted report: that could move it out of the approval queue.
+      if (!widget.editMode) {
+        await inspectionRequestsService.startInspection(widget.requestId);
+      }
 
       if (!mounted) return;
       setState(() => _inspectionStarted = true);
@@ -3142,7 +3153,7 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
                     children: [
                       Expanded(
                         child: Text(
-                          'Start Inspection',
+                          widget.editMode ? 'Edit Inspection' : 'Start Inspection',
                           style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w900),
                         ),
                       ),
@@ -3246,7 +3257,9 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
                                         child: CircularProgressIndicator(strokeWidth: 2),
                                       )
                                     : const Icon(Icons.check),
-                                label: Text(_submitting ? 'Submitting...' : 'Submit'),
+                                label: Text(_submitting
+                                    ? 'Submitting...'
+                                    : (widget.editMode ? 'Resubmit' : 'Submit')),
                               )
                             : FilledButton.icon(
                                 onPressed: (_savingDraft || _startingInspection) ? null : () => _next(selected),
@@ -3450,7 +3463,10 @@ class _StartInspectionPageState extends State<StartInspectionPage> {
       await inspectionRequestsService.submitInspection(payload);
 
       if (!mounted) return;
-      _snack('Inspection submitted successfully', 'success');
+      _snack(
+        widget.editMode ? 'Inspection updated and sent for approval again' : 'Inspection submitted successfully',
+        'success',
+      );
 
       if (context.canPop()) {
         context.pop();

@@ -1053,6 +1053,61 @@ class _ItemRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final controls = Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+          // Weightage field
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Wt',
+                  style: TextStyle(fontSize: 10, color: Colors.black38)),
+              const SizedBox(height: 2),
+              _WeightageChip(
+                controller: item.weightageCtrl,
+                onChanged: onChanged,
+              ),
+            ],
+          ),
+          const SizedBox(width: 10),
+          // Required toggle
+          Tooltip(
+            message: item.isRequired ? 'Required' : 'Optional',
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Required',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: item.isRequired ? Colors.black54 : Colors.black26,
+                  ),
+                ),
+                Switch(
+                  value: item.isRequired,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onChanged: (v) {
+                    item.isRequired = v;
+                    onChanged();
+                  },
+                ),
+              ],
+            ),
+          ),
+          if (canDelete && showDelete)
+            _MiniIconButton(
+              tooltip: 'Delete item',
+              onPressed: onDelete,
+              icon: Icons.delete_outline,
+            ),
+      ],
+    );
+
+    // On phones the controls go under the item text, so the name keeps
+    // the full row width.
+    return LayoutBuilder(builder: (context, constraints) {
+    final narrow = constraints.maxWidth < 480;
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Row(
@@ -1103,59 +1158,17 @@ class _ItemRow extends StatelessWidget {
                     onChanged: (_) => onChanged(),
                   ),
                 ),
+                if (narrow) controls,
               ],
             ),
           ),
-          // Weightage field
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text('Wt',
-                  style: TextStyle(fontSize: 10, color: Colors.black38)),
-              const SizedBox(height: 2),
-              _WeightageChip(
-                controller: item.weightageCtrl,
-                onChanged: onChanged,
-              ),
-            ],
-          ),
-          const SizedBox(width: 10),
-          // Required toggle
-          Tooltip(
-            message: item.isRequired ? 'Required' : 'Optional',
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Required',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: item.isRequired ? Colors.black54 : Colors.black26,
-                  ),
-                ),
-                Switch(
-                  value: item.isRequired,
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  onChanged: (v) {
-                    item.isRequired = v;
-                    onChanged();
-                  },
-                ),
-              ],
-            ),
-          ),
-          if (canDelete && showDelete)
-            _MiniIconButton(
-              tooltip: 'Delete item',
-              onPressed: onDelete,
-              icon: Icons.delete_outline,
-            ),
+          if (!narrow) controls,
         ],
       ),
     );
+    });
   }
 }
-
 // ─── Nodes ────────────────────────────────────────────────────────────────
 
 class _SectionNode {

@@ -13,7 +13,16 @@ class AutoScopeApp extends StatelessWidget {
       title: 'Auto Scope',
       theme: ThemeData(
         useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF1E5EFF),
+        // Fidelity keeps buttons and accents close to the brand blue instead
+        // of the muted indigo the default scheme derives from it.
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF1E5EFF),
+          dynamicSchemeVariant: DynamicSchemeVariant.fidelity,
+        ).copyWith(
+          // Softer fill for tonal buttons and chips (View Details, Manage).
+          secondaryContainer: const Color(0xFFE3EAFF),
+          onSecondaryContainer: const Color(0xFF0B3BB5),
+        ),
         scaffoldBackgroundColor: const Color(0xFFF6F8FC),
         cardTheme: CardThemeData(
           elevation: 0,

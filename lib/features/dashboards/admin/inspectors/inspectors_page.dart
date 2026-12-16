@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../shared/app_shell.dart';
 import '../../../shared/widgets/pagination_bar.dart';
+import '../../../shared/utils/display_format.dart';
 import '../../../shared/utils/responsive.dart';
 import '../../../../models/app_user.dart';
 import '../../../../services/service_locator.dart';
@@ -274,7 +275,7 @@ class _InspectorCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 12),
                 Chip(
-                  label: Text(assigned ? 'assigned' : 'not assigned'),
+                  label: Text(assigned ? 'Assigned' : 'Not Assigned'),
                   backgroundColor: assigned ? Colors.purple.withValues(alpha: 0.12) : Colors.grey.withValues(alpha: 0.12),
                   side: BorderSide(
                     color: assigned ? Colors.purple.withValues(alpha: 0.20) : Colors.grey.withValues(alpha: 0.20),
@@ -282,7 +283,7 @@ class _InspectorCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
                 Chip(
-                  label: Text(status),
+                  label: Text(prettyLabel(status)),
                   backgroundColor: isAvailable ? Colors.green.withValues(alpha: 0.12) : Colors.orange.withValues(alpha: 0.12),
                   side: BorderSide(
                     color: isAvailable ? Colors.green.withValues(alpha: 0.20) : Colors.orange.withValues(alpha: 0.20),
@@ -354,14 +355,14 @@ class _InspectorCard extends StatelessWidget {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Chip(
-                    label: Text(assigned ? 'assigned' : 'not assigned'),
+                    label: Text(assigned ? 'Assigned' : 'Not Assigned'),
                     backgroundColor: assigned ? Colors.purple.withOpacity(0.12) : Colors.grey.withOpacity(0.12),
                     side: BorderSide(
                       color: assigned ? Colors.purple.withOpacity(0.20) : Colors.grey.withOpacity(0.20),
                     ),
                   ),
                   Chip(
-                    label: Text(status),
+                    label: Text(prettyLabel(status)),
                     backgroundColor: isAvailable ? Colors.green.withOpacity(0.12) : Colors.orange.withOpacity(0.12),
                     side: BorderSide(
                       color: isAvailable ? Colors.green.withOpacity(0.20) : Colors.orange.withOpacity(0.20),

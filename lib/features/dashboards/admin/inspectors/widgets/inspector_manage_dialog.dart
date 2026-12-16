@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../../../../../models/app_user.dart';
 import '../../../../../services/service_locator.dart';
 import '../../../../shared/top_snackbar.dart';
+import '../../../../shared/utils/display_format.dart';
 
 class InspectorManageDialog extends StatefulWidget {
   final AppUser inspector;
@@ -174,7 +175,7 @@ class _InspectorManageDialogState extends State<InspectorManageDialog> {
                 runSpacing: 8,
                 children: [
                   Chip(
-                    label: Text(assigned ? 'assigned' : 'not assigned'),
+                    label: Text(assigned ? 'Assigned' : 'Not Assigned'),
                     backgroundColor: assigned
                         ? Colors.purple.withOpacity(0.12)
                         : Colors.grey.withOpacity(0.12),
@@ -185,7 +186,7 @@ class _InspectorManageDialogState extends State<InspectorManageDialog> {
                     ),
                   ),
                   Chip(
-                    label: Text(u.status),
+                    label: Text(prettyLabel(u.status)),
                     backgroundColor: u.status.toLowerCase() == 'active'
                         ? Colors.green.withOpacity(0.12)
                         : Colors.orange.withOpacity(0.12),

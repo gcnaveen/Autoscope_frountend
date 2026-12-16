@@ -37,7 +37,9 @@ String normalizeContentType(String? ct) {
   final semi = v.indexOf(';');
   if (semi >= 0) v = v.substring(0, semi).trim();
 
-  if (v == 'video/quicktime') return 'video/quicktime';
+  // iPhone .mov: same MP4-family file. Labelled video/mp4 so Chrome/Edge will
+  // play it (they refuse the video/quicktime label even when they can decode it).
+  if (v == 'video/quicktime') return 'video/mp4';
   if (v == 'video/m4v') return 'video/mp4';
   if (v.startsWith('video/')) return v;
 
@@ -49,12 +51,106 @@ String normalizeContentType(String? ct) {
   return '';
 }
 
+/// Takes a photo. Phones and tablets open the device's own camera app (all
+/// its lenses and zoom); laptops and desktops use the in-page webcam camera.
+/// Must be called straight from a tap, before any `await`, or the browser
+/// may refuse to open the camera app.
 Future<CapturedPhotoBytes?> capturePhotoBytesViaPopup(BuildContext context) async {
+  if (isTouchDevice) {
+    final file = await pickFromDeviceCamera('image/*');
+    if (file == null) return null;
+    return CapturedPhotoBytes(
+      bytes: await photoFileToJpeg(file),
+      fileName: 'capture_${DateTime.now().millisecondsSinceEpoch}.jpg',
+      contentType: 'image/jpeg',
+    );
+  }
   return showDialog<CapturedPhotoBytes?>(
     context: context,
     barrierDismissible: false,
     builder: (_) => const _WebCameraCaptureDialog(),
   );
+}
+
+/// Phones and tablets: a touch screen is the main input (iPads included,
+/// which report themselves as Macs).
+bool get isTouchDevice {
+  try {
+    final nav = html.window.navigator;
+    return html.window.matchMedia('(pointer: coarse)').matches ||
+        (nav.platform == 'MacIntel' && (nav.maxTouchPoints ?? 0) > 1);
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Opens the device's camera app for a photo (`image/*`) or video
+/// (`video/*`). Resolves with the file, or null if the user backs out.
+Future<html.File?> pickFromDeviceCamera(String accept) {
+  final input = html.FileUploadInputElement()
+    ..accept = accept
+    ..setAttribute('capture', 'environment')
+    ..style.display = 'none';
+  html.document.body!.append(input); // iPhones need it in the page
+
+  final done = Completer<html.File?>();
+  StreamSubscription<html.Event>? focusSub;
+  void finish(html.File? file) {
+    if (done.isCompleted) return;
+    done.complete(file);
+    focusSub?.cancel();
+    input.remove();
+  }
+
+  input.onChange.first.then((_) {
+    final files = input.files;
+    finish(files == null || files.isEmpty ? null : files.first);
+  });
+  input.on['cancel'].first.then((_) => finish(null));
+  // Older browsers don't report a cancel: back on the page with no file
+  // after a few seconds means the user backed out.
+  focusSub = html.window.onFocus.listen((_) {
+    Future.delayed(const Duration(seconds: 3), () => finish(null));
+  });
+
+  input.click();
+  return done.future;
+}
+
+/// Shrinks a camera-app photo to upload size (longest side 1920px) without
+/// cropping it.
+Future<Uint8List> photoFileToJpeg(html.File file) async {
+  final url = html.Url.createObjectUrlFromBlob(file);
+  try {
+    final img = html.ImageElement(src: url);
+    await img.decode();
+    final w = img.naturalWidth, h = img.naturalHeight;
+    final scale = math.min(1.0, 1920 / math.max(w, h));
+    final canvas = html.CanvasElement(width: (w * scale).round(), height: (h * scale).round());
+    canvas.context2D.drawImageScaled(img, 0, 0, canvas.width!, canvas.height!);
+    final blob = await canvas.toBlob('image/jpeg', 0.92);
+    return await readBlobBytes(blob);
+  } finally {
+    html.Url.revokeObjectUrl(url);
+  }
+}
+
+Future<Uint8List> readBlobBytes(html.Blob blob) {
+  final c = Completer<Uint8List>();
+  final reader = html.FileReader();
+  reader.onLoad.listen((_) {
+    final r = reader.result;
+    if (r is ByteBuffer) {
+      c.complete(Uint8List.view(r));
+    } else if (r is Uint8List) {
+      c.complete(r);
+    } else {
+      c.completeError(Exception('Could not read the file.'));
+    }
+  });
+  reader.onError.listen((_) => c.completeError(reader.error ?? Exception('Could not read the file.')));
+  reader.readAsArrayBuffer(blob);
+  return c.future;
 }
 
 class _WebCameraCaptureDialog extends StatefulWidget {
@@ -414,20 +510,7 @@ class _WebCameraCaptureDialogState extends State<_WebCameraCaptureDialog> {
   }
 
   /// Shrinks a camera-app photo to upload size without cropping it.
-  Future<Uint8List> _photoFileToJpeg(html.File file) async {
-    final url = html.Url.createObjectUrlFromBlob(file);
-    try {
-      final img = html.ImageElement(src: url);
-      await img.decode();
-      final w = img.naturalWidth, h = img.naturalHeight;
-      final scale = math.min(1.0, 1920 / math.max(w, h));
-      final canvas = html.CanvasElement(width: (w * scale).round(), height: (h * scale).round());
-      canvas.context2D.drawImageScaled(img, 0, 0, canvas.width!, canvas.height!);
-      return await _blobToBytes(await _canvasToBlob(canvas, 'image/jpeg', 0.92));
-    } finally {
-      html.Url.revokeObjectUrl(url);
-    }
-  }
+  Future<Uint8List> _photoFileToJpeg(html.File file) => photoFileToJpeg(file);
 
   String _friendlyError(String raw) {
     final v = raw.toLowerCase();

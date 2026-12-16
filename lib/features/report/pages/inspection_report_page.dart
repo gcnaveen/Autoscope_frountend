@@ -12,12 +12,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show rootBundle, Clipboard, ClipboardData;
 import 'package:http/http.dart' as http;
+import 'package:go_router/go_router.dart';
 
 import '../../shared/app_shell.dart';
 import '../../../services/service_locator.dart';
 import '../../shared/top_snackbar.dart';
 import '../../shared/utils/image_compress.dart';
+import '../../shared/utils/responsive.dart';
 import '../../shared/widgets/web_camera_capture_web.dart';
+import '../../shared/widgets/video_thumb.dart';
 
 const String kCarTopDamageAsset = 'assets/images/car_views/top.jpg';
 
@@ -35,6 +38,8 @@ class InspectionReportPage extends StatefulWidget {
   final bool printMode;
   final bool isForApproval;
   final bool noShell;
+  /// Inspector's own view: also show reports still awaiting admin approval.
+  final bool allowPending;
   const InspectionReportPage({
     super.key,
     required this.inspectionId,
@@ -43,6 +48,7 @@ class InspectionReportPage extends StatefulWidget {
     this.printMode = false,
     this.isForApproval = false,
     this.noShell = false,
+    this.allowPending = false,
   });
 
   @override
@@ -53,6 +59,9 @@ class _InspectionReportPageState extends State<InspectionReportPage> {
   late Future<Map<String, dynamic>> _future;
   List<String>? _disclaimerPoints;
   ({String name, String email, String phone})? _client;
+  /// When the customer made the request (the request's `createdAt`). Only known
+  /// when opened from a dashboard; shared links have no request to read.
+  String? _requestedAt;
   bool _autoPrintScheduled = false;
 
   @override
@@ -80,12 +89,18 @@ class _InspectionReportPageState extends State<InspectionReportPage> {
       if (_extractId(request['inspectionId']) != widget.inspectionId) return;
 
       final user = _asMap(request['userId']);
-      if (user.isEmpty || !mounted) return;
-      setState(() => _client = (
+      final requestedAt = _cleanStr(request['createdAt']);
+      if (!mounted) return;
+      setState(() {
+        if (requestedAt.isNotEmpty) _requestedAt = requestedAt;
+        if (user.isNotEmpty) {
+          _client = (
             name: '${_cleanStr(user['firstName'])} ${_cleanStr(user['lastName'])}'.trim(),
             email: _cleanStr(user['email']),
             phone: _cleanStr(user['phone']),
-          ));
+          );
+        }
+      });
     } catch (_) {
       // The report is still complete without the client section.
     }
@@ -179,7 +194,8 @@ class _InspectionReportPageState extends State<InspectionReportPage> {
             // is left untouched — it already handles these statuses.
             if (!widget.isAdminContext) {
               final gateStatus = (inspection['status'] ?? '').toString().toLowerCase().trim();
-              if (gateStatus == 'pending_admin_approval' || gateStatus == 'rejected') {
+              if (gateStatus == 'rejected' ||
+                  (gateStatus == 'pending_admin_approval' && !widget.allowPending)) {
                 return Padding(
                   padding: const EdgeInsets.all(24),
                   child: Column(
@@ -212,11 +228,22 @@ class _InspectionReportPageState extends State<InspectionReportPage> {
             return _ReportView(
               inspection: inspection,
               client: _client ?? _clientFromReport(inspection),
+              requestedAt: _requestedAt ?? _cleanStr(inspection['requestedAt']),
               onRetry: _retry,
               disclaimerPoints: _disclaimerPoints,
               isAdminContext: widget.isAdminContext,
               printMode: widget.printMode,
               isForApproval: widget.isForApproval,
+              awaitingApproval: !widget.isAdminContext &&
+                  (inspection['status'] ?? '').toString().toLowerCase().trim() == 'pending_admin_approval',
+              // Inspector's own view: a submitted report can still be edited
+              // until the admin approves it.
+              onEdit: widget.allowPending &&
+                      (widget.requestId ?? '').trim().isNotEmpty &&
+                      (inspection['status'] ?? '').toString().toLowerCase().trim() == 'pending_admin_approval'
+                  ? () => context.go(
+                      '/dashboard/inspector/requests/${Uri.encodeComponent(widget.requestId!.trim())}/start?edit=1')
+                  : null,
             );
           },
         ),
@@ -245,19 +272,29 @@ class _InspectionReportPageState extends State<InspectionReportPage> {
 class _ReportView extends StatefulWidget {
   final Map<String, dynamic> inspection;
   final ({String name, String email, String phone})? client;
+  /// ISO date the customer made the request; empty when unknown.
+  final String requestedAt;
   final VoidCallback onRetry;
   final List<String>? disclaimerPoints;
   final bool isAdminContext;
   final bool printMode;
   final bool isForApproval;
+  /// Not approved yet (inspector's view): no sharing or PDF until it is.
+  final bool awaitingApproval;
+  /// Opens the inspection form to edit and resubmit; null hides the button.
+  final VoidCallback? onEdit;
+
   const _ReportView({
     required this.inspection,
     this.client,
+    this.requestedAt = '',
     required this.onRetry,
     this.disclaimerPoints,
     this.isAdminContext = false,
     this.printMode = false,
     this.isForApproval = false,
+    this.awaitingApproval = false,
+    this.onEdit,
   });
 
   @override
@@ -524,10 +561,10 @@ class _ReportViewState extends State<_ReportView> {
     final virId = id.isEmpty ? '-' : _formatVirId(id, inspection['inspectionDate']);
     final overallRating = _toDouble(inspection['overallRating']);
 
-    final inspectionDate = _fmtIso(inspection['inspectionDate']);
+    // Only these three dates are shown (client request).
+    final requestedAt = _fmtIso(widget.requestedAt);
     final completedAt = _fmtIso(inspection['completedAt']);
-    final createdAt = _fmtIso(inspection['createdAt']);
-    final updatedAt = _fmtIso(inspection['updatedAt']);
+    final approvedAt = _fmtIso(inspection['adminApprovedAt']);
 
     final notes = _cleanStr(inspection['notes']);
 
@@ -543,14 +580,57 @@ class _ReportViewState extends State<_ReportView> {
             SizedBox(key: _scrollAnchorKey, height: 0),
             _HeaderRow(
               title: 'Inspection Report',
-              onDownload: _downloadReport,
+              onDownload: widget.awaitingApproval
+                  ? () => showTopSnack(context, 'The PDF can be downloaded once the admin approves this report.',
+                      variant: 'warning')
+                  : _downloadReport,
               downloading: _downloading,
-              onCopyLink: kIsWeb ? _copyShareLink : null,
+              onCopyLink: kIsWeb && !widget.awaitingApproval ? _copyShareLink : null,
               showReview: _canReview,
               reviewSubmitted: _reviewSubmitted,
               onReview: (_canReview && !_reviewSubmitted) ? () => _openReviewDialog(auto: false) : null,
             ),
             const SizedBox(height: 12),
+            if (widget.awaitingApproval) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.orange.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.orange.withValues(alpha: 0.30)),
+                ),
+                child: Wrap(
+                  spacing: 12,
+                  runSpacing: 10,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  alignment: WrapAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.hourglass_top, color: Colors.orange, size: 20),
+                        const SizedBox(width: 10),
+                        Flexible(
+                          child: Text(
+                            widget.onEdit != null
+                                ? 'Awaiting admin approval. You can still edit and resubmit it. Sharing and download open once approved.'
+                                : 'Awaiting admin approval. This report may still change, and it can be shared or downloaded once approved.',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (widget.onEdit != null)
+                      FilledButton.icon(
+                        onPressed: widget.onEdit,
+                        icon: const Icon(Icons.edit_outlined, size: 18),
+                        label: const Text('Edit Inspection'),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
 
             // top info cards
             LayoutBuilder(
@@ -565,10 +645,9 @@ class _ReportViewState extends State<_ReportView> {
                     children: [
                       _kv('Inspection ID', virId),
                       _kv('Overall Rating', overallRating == null ? '-' : overallRating.toStringAsFixed(2)),
-                      _kv('Inspection Date', inspectionDate.isEmpty ? '-' : inspectionDate),
-                      if (completedAt.isNotEmpty) _kv('Completed At', completedAt),
-                      _kv('Created At', createdAt.isEmpty ? '-' : createdAt),
-                      _kv('Updated At', updatedAt.isEmpty ? '-' : updatedAt),
+                      if (requestedAt.isNotEmpty) _kv('Requested At', requestedAt),
+                      _kv('Inspection Completed At', completedAt.isEmpty ? '-' : completedAt),
+                      if (approvedAt.isNotEmpty) _kv('Approved At', approvedAt),
                     ],
                   ),
                 );
@@ -1134,6 +1213,7 @@ class _ReportViewState extends State<_ReportView> {
         carImageUri: carUri,
         signatureUri: sigBytes == null ? '' : 'data:image/png;base64,${base64Encode(sigBytes)}',
         client: widget.client,
+        requestedAt: widget.requestedAt,
         pdfFileName: fileName,
         contentWidthPx: contentWidth,
       );
@@ -1176,7 +1256,7 @@ class _ReportViewState extends State<_ReportView> {
       await loaded.future.timeout(const Duration(seconds: 10));
 
       final err = await finished.future.timeout(
-        const Duration(seconds: 45),
+        const Duration(seconds: 120), // phones are slower
         onTimeout: () => throw Exception('Timed out generating the PDF.'),
       );
       if (err != null) throw Exception(err);
@@ -1198,6 +1278,7 @@ class _ReportViewState extends State<_ReportView> {
     String carImageUri = '',
     String signatureUri = '',
     ({String name, String email, String phone})? client,
+    String requestedAt = '',
     String pdfFileName = 'inspection_report.pdf',
     double contentWidthPx = 1150,
   }) {
@@ -1282,10 +1363,9 @@ class _ReportViewState extends State<_ReportView> {
     final overallRating = _toDouble(inspection['overallRating']);
     final overallRatingStr = overallRating?.toStringAsFixed(2) ?? '-';
     final rlabel = ratingLabel(overallRating);
-    final inspDate  = _fmtIso(inspection['inspectionDate']);
+    final reqDate   = _fmtIso(requestedAt);
     final compDate  = _fmtIso(inspection['completedAt']);
-    final createDate = _fmtIso(inspection['createdAt']);
-    final updateDate = _fmtIso(inspection['updatedAt']);
+    final apprDate  = _fmtIso(inspection['adminApprovedAt']);
     final notes = s(inspection['notes']);
 
     final inspector = _asMap(inspection['inspectorId']);
@@ -1357,10 +1437,9 @@ class _ReportViewState extends State<_ReportView> {
     <div class="card-title">Report Information</div>
     ${kv('Inspection ID', virId)}
     ${kv('Overall Rating', overallRatingStr)}
-    ${kv('Inspection Date', inspDate.isEmpty ? '-' : inspDate)}
-    ${compDate.isNotEmpty ? kv('Completed At', compDate) : ''}
-    ${kv('Created At', createDate.isEmpty ? '-' : createDate)}
-    ${kv('Updated At', updateDate.isEmpty ? '-' : updateDate)}
+    ${reqDate.isNotEmpty ? kv('Requested At', reqDate) : ''}
+    ${kv('Inspection Completed At', compDate.isEmpty ? '-' : compDate)}
+    ${apprDate.isNotEmpty ? kv('Approved At', apprDate) : ''}
   </div>
   <div style="display:flex;flex-direction:column">
   <div class="card"${client == null ? ' style="flex:1"' : ''}>
@@ -1849,11 +1928,21 @@ class _ReportViewState extends State<_ReportView> {
     window.__reportPdfError = null;
 
     function __startPdfExport(){
+      // Phones can't draw very large images (iPhones stop at about 16 million
+      // pixels, and the whole report is drawn as one), so render less sharply
+      // there; desktops keep 2×.
+      var scale = 2;
+      var phone = /iPhone|iPad|iPod|Android/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      if (phone) {
+        var h = Math.max(document.body.scrollHeight, 1);
+        scale = Math.max(0.8, Math.min(2, Math.sqrt(14000000 / ($contentWidthPx * h))));
+      }
       var opts = {
         margin: 0,
         filename: '$pdfFileName',
         image: { type: 'jpeg', quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true, allowTaint: false, width: $contentWidthPx, windowWidth: $contentWidthPx },
+        html2canvas: { scale: scale, useCORS: true, allowTaint: false, width: $contentWidthPx, windowWidth: $contentWidthPx },
         jsPDF: { unit: 'pt', format: [$pdfPageWidthPt, $pdfPageHeightPt], orientation: 'portrait' },
         pagebreak: { mode: ['css', 'legacy'] }
       };
@@ -1862,7 +1951,20 @@ class _ReportViewState extends State<_ReportView> {
       function __notifyParent(result){
         try { parent.postMessage('reportPdf:$pdfFileName:' + result, '*'); } catch (_) {}
       }
-      html2pdf().set(opts).from(document.body).save().then(function(){
+      // Save from the main page, not this frame: the frame is removed as soon
+      // as it reports back, which could cancel a download it started itself.
+      html2pdf().set(opts).from(document.body).outputPdf('blob').then(function(blob){
+        // Safari opens a PDF-typed file in a preview tab instead of saving it.
+        // A generic type makes every browser save it; the .pdf name is kept.
+        var file = new Blob([blob], { type: 'application/octet-stream' });
+        var url = parent.URL.createObjectURL(file);
+        var a = parent.document.createElement('a');
+        a.href = url;
+        a.download = '$pdfFileName';
+        a.style.display = 'none';
+        parent.document.body.appendChild(a);
+        a.click();
+        parent.setTimeout(function(){ a.remove(); parent.URL.revokeObjectURL(url); }, 60000);
         window.__reportPdfDone = true;
         __notifyParent('done');
       }).catch(function(e){
@@ -2665,10 +2767,14 @@ class _PhotosBlock extends StatelessWidget {
                   photos: photos,
                   sectionToPhotoIdx: sectionToPhotoIdx,
                   onTapIndex: onThumbClick,
+                  fillWidth: !wide,
                 );
 
                 if (!wide) {
+                  // Full width on phones and tablets (it used to shrink to
+                  // the thumbnails and sit centered).
                   return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       hero,
                       const SizedBox(height: 12),
@@ -2819,11 +2925,14 @@ class _SectionThumbs extends StatelessWidget {
   final List<_PhotoRef> photos;
   final Map<String, List<int>> sectionToPhotoIdx;
   final void Function(int index) onTapIndex;
+  /// Size the thumbnails so each row fills the width, instead of fixed tiles.
+  final bool fillWidth;
 
   const _SectionThumbs({
     required this.photos,
     required this.sectionToPhotoIdx,
     required this.onTapIndex,
+    this.fillWidth = false,
   });
 
   @override
@@ -2837,7 +2946,12 @@ class _SectionThumbs extends StatelessWidget {
         border: Border.all(color: Colors.black.withValues(alpha: 0.06)),
       ),
       padding: const EdgeInsets.all(12),
-      child: SingleChildScrollView(
+      child: LayoutBuilder(builder: (context, c) {
+      // About 110px per tile, at least 3 per row.
+      const gap = 10.0;
+      final cols = math.max(3, ((c.maxWidth + gap) / 120).floor());
+      final tileW = fillWidth && c.maxWidth.isFinite ? (c.maxWidth - gap * (cols - 1)) / cols - 0.01 : 110.0;
+      return SingleChildScrollView(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -2852,6 +2966,7 @@ class _SectionThumbs extends StatelessWidget {
                     _ThumbTile(
                       url: photos[idx].url,
                       onTap: () => onTapIndex(idx),
+                      width: tileW,
                     ),
                 ],
               ),
@@ -2859,7 +2974,8 @@ class _SectionThumbs extends StatelessWidget {
             ]
           ],
         ),
-      ),
+      );
+      }),
     );
   }
 }
@@ -2867,21 +2983,24 @@ class _SectionThumbs extends StatelessWidget {
 class _ThumbTile extends StatelessWidget {
   final String url;
   final VoidCallback onTap;
+  final double width;
 
   const _ThumbTile({
     required this.url,
     required this.onTap,
+    this.width = 110,
   });
 
   @override
   Widget build(BuildContext context) {
+    final height = width * 70 / 110;
     return SizedBox(
-      width: 110,
-      height: 70,
+      width: width,
+      height: height,
       child: _NetImageBox(
         url: url,
-        width: 110,
-        height: 70,
+        width: width,
+        height: height,
         onTap: onTap,
       ),
     );
@@ -2960,12 +3079,7 @@ class _VideoTile extends StatelessWidget {
           onTap: onTap,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(12),
-            child: Container(
-              color: Colors.black.withValues(alpha: 0.08),
-              child: const Center(
-                child: Icon(Icons.play_circle_fill, size: 44),
-              ),
-            ),
+            child: VideoThumb(url: url, width: 170, height: 110, iconSize: 44),
           ),
         ),
       ),
@@ -3006,7 +3120,43 @@ class _HtmlVideoPlayerState extends State<_HtmlVideoPlayer> {
         v.setAttribute('playsinline', 'true');
         v.setAttribute('webkit-playsinline', 'true');
 
-        return v;
+        // If this browser can't decode the video (e.g. an iPhone HEVC clip on
+        // a laptop without HEVC support), show a link instead of a blank box.
+        final box = html.DivElement()
+          ..style.width = '100%'
+          ..style.height = '100%'
+          ..append(v);
+        v.onError.first.then((_) {
+          final link = html.AnchorElement(href: widget.url)
+            ..text = 'Open video'
+            ..target = '_blank'
+            ..rel = 'noopener'
+            ..style.color = '#ffffff'
+            ..style.fontWeight = '600'
+            ..style.textDecoration = 'underline';
+          final msg = html.DivElement()
+            ..text = "This browser can't play this video here."
+            ..style.marginBottom = '8px';
+          box.children = [
+            html.DivElement()
+              ..style.width = '100%'
+              ..style.height = '100%'
+              ..style.display = 'flex'
+              ..style.flexDirection = 'column'
+              ..style.alignItems = 'center'
+              ..style.justifyContent = 'center'
+              ..style.textAlign = 'center'
+              ..style.padding = '16px'
+              ..style.boxSizing = 'border-box'
+              ..style.background = '#111111'
+              ..style.color = '#dddddd'
+              ..style.fontFamily = 'sans-serif'
+              ..style.fontSize = '14px'
+              ..children = [msg, link],
+          ];
+        });
+
+        return box;
       });
     }
   }
@@ -3221,6 +3371,54 @@ class _ChecklistRow extends StatelessWidget {
     final status = _cleanStr(item['status']).isEmpty ? '-' : _cleanStr(item['status']);
     final rating = item['rating'];
     final remarks = _cleanStr(item['remarks']);
+
+    // Phones: four columns are too narrow and words break mid-word, so the
+    // name goes on top with status and rating side by side below it.
+    if (Responsive.isMobile(context)) {
+      return Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${pos ?? ''}.',
+                      style: const TextStyle(fontWeight: FontWeight.w900, color: Colors.black54),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(label, style: const TextStyle(fontWeight: FontWeight.w800)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(child: _StatusChip(status: status)),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _RatingChip(rating: rating, notApplicable: _isNotApplicable(status)),
+                    ),
+                  ],
+                ),
+                if (remarks.trim().isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    remarks,
+                    style: const TextStyle(color: Colors.black87, height: 1.25),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+        ],
+      );
+    }
 
     return Column(
       children: [

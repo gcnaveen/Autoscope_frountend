@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../shared/app_shell.dart';
+import '../../shared/utils/display_format.dart';
 import '../../shared/utils/request_status.dart';
 import '../../shared/widgets/pagination_bar.dart';
+import '../../shared/widgets/sort_menu.dart';
 import '../../shared/widgets/status_tabs.dart';
 import '../../shared/utils/responsive.dart';
 import '../../../services/service_locator.dart';
@@ -22,6 +24,7 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
   List<Map<String, dynamic>> _jobs = [];
   String? _tab; // status shown, null = All
   DateTimeRange? _dateRange;
+  int _sort = 0;
   int _page = 1;
   static const int _pageSize = 20;
   bool _loading = true;
@@ -82,6 +85,17 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
         .firstWhere((x) => x.isNotEmpty, orElse: () => '');
     return DateTime.tryParse(raw)?.toLocal();
   }
+
+  DateTime? _dateOf(Map<String, dynamic> r, String key) => DateTime.tryParse(_s(r[key]))?.toLocal();
+
+  late final List<SortOption<Map<String, dynamic>>> _sortOptions = [
+    SortOption('Newest first', (a, b) => compareDates(_dateOf(a, 'createdAt'), _dateOf(b, 'createdAt'), newestFirst: true)),
+    SortOption('Oldest first', (a, b) => compareDates(_dateOf(a, 'createdAt'), _dateOf(b, 'createdAt'))),
+    SortOption('Preferred date (soonest)', (a, b) => compareDates(_dateOf(a, 'preferredDate'), _dateOf(b, 'preferredDate'))),
+    SortOption('Recently updated', (a, b) => compareDates(_dateOf(a, 'updatedAt'), _dateOf(b, 'updatedAt'), newestFirst: true)),
+    SortOption('Customer (A–Z)', (a, b) => compareText(_customerOf(a), _customerOf(b))),
+    SortOption('City (A–Z)', (a, b) => compareText(_cityOf(a), _cityOf(b))),
+  ];
 
   bool _matchesSearch(Map<String, dynamic> r) {
     final range = _dateRange;
@@ -152,6 +166,14 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
           spacing: 8,
           runSpacing: 8,
           children: [
+            SortMenu(
+              options: _sortOptions,
+              selected: _sort,
+              onSelected: (i) => setState(() {
+                _sort = i;
+                _page = 1;
+              }),
+            ),
             OutlinedButton.icon(
               onPressed: _pickDateRange,
               icon: const Icon(Icons.date_range_outlined, size: 18),
@@ -203,11 +225,7 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
     final raw = r['inspectionDate'] ?? r['scheduledAt'] ?? r['createdAt'];
     final s = _s(raw);
     if (s.isEmpty) return '';
-    final dt = DateTime.tryParse(s);
-    if (dt == null) return s;
-    final local = dt.toLocal();
-    return '${local.year}-${local.month.toString().padLeft(2, '0')}-${local.day.toString().padLeft(2, '0')} '
-        '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
+    return prettyDateTime(s);
   }
 
   /// Customer preferred slot (what the admin sees as "Preferred"), falling
@@ -215,8 +233,7 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
   String _formatPreferred(Map<String, dynamic> r) {
     final dt = DateTime.tryParse(_s(r['preferredDate']));
     if (dt == null) return '';
-    final local = dt.toLocal();
-    final date = '${local.year}-${local.month.toString().padLeft(2, '0')}-${local.day.toString().padLeft(2, '0')}';
+    final date = prettyDate(dt);
     final time = _s(r['preferredTime']).trim();
     return time.isEmpty ? date : '$date $time';
   }
@@ -338,7 +355,9 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
   Widget _buildJobCard(Map<String, dynamic> r, bool isMobile, bool isTablet, bool isVeryNarrow) {
     final status = _statusOf(r);
     final isCompleted = _isCompletedStatus(status);
-    final canViewReport = _tabOf(r) == 'completed' && _inspectionIdOf(r) != null;
+    // Finished reports can be viewed while they await approval too.
+    final canViewReport = (_tabOf(r) == 'completed' || _tabOf(r) == 'pending_admin_approval') &&
+        _inspectionIdOf(r) != null;
     final rejected = _isRejected(r);
     // Label matches the tab while a finished job still awaits approval.
     final chipStatus = _tabOf(r) == 'pending_admin_approval' ? 'pending_admin_approval' : status;
@@ -375,7 +394,7 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
         borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
-        rejected ? 'Rejected' : chipStatus,
+        rejected ? 'Rejected' : prettyLabel(chipStatus),
         style: TextStyle(
           fontWeight: FontWeight.w800,
           color: rejected ? Colors.red.shade800 : null,
@@ -424,7 +443,7 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
                         ),
                         if (hasRequestNo && type.isNotEmpty) ...[
                           const SizedBox(height: 2),
-                          Text(type, style: const TextStyle(color: Colors.black54)),
+                          Text(prettyLabel(type), style: const TextStyle(color: Colors.black54)),
                         ],
                         if (car.isNotEmpty || customer.isNotEmpty || city.isNotEmpty) ...[
                           const SizedBox(height: 8),
@@ -506,8 +525,8 @@ class _InspectorDashboardPageState extends State<InspectorDashboardPage> {
     final counts = countByStatus(_jobs.map(_tabOf));
     // The selected status may have no jobs left after a refresh → show All.
     final tab = counts.containsKey(_tab) ? _tab : null;
-    final filtered =
-        _jobs.where((r) => (tab == null || _tabOf(r) == tab) && _matchesSearch(r)).toList();
+    final filtered = sortedBy(
+        _jobs.where((r) => (tab == null || _tabOf(r) == tab) && _matchesSearch(r)), _sortOptions[_sort]);
     final totalPages = (filtered.length / _pageSize).ceil().clamp(1, 999999);
     final page = _page.clamp(1, totalPages);
     final visible = filtered.skip((page - 1) * _pageSize).take(_pageSize);

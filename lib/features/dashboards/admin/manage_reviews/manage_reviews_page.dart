@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../shared/app_shell.dart';
+import '../../../shared/utils/display_format.dart';
 import '../../../shared/widgets/pagination_bar.dart';
 import '../../../../services/service_locator.dart';
 
@@ -291,8 +292,8 @@ class _ManageReviewsPageState extends State<ManageReviewsPage> {
                             spacing: 12,
                             runSpacing: 8,
                             children: [
-                              _kv('Request', requestId),
-                              _kv('Created', createdAt),
+                              if (requestId.isNotEmpty && requestId != '-') _kv('Request', requestId),
+                              _kv('Created', prettyDateTime(createdAt)),
                             ],
                           ),
 

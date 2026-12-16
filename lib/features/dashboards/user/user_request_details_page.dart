@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../shared/app_shell.dart';
+import '../../shared/utils/display_format.dart';
 import '../../../../services/service_locator.dart';
 import '../../shared/top_snackbar.dart';
 
@@ -301,8 +302,8 @@ class _UserRequestDetailsPageState extends State<UserRequestDetailsPage> {
                         runSpacing: 10,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          _Pill(label: 'Type: $type'),
-                          _Pill(label: 'Status: $status', tone: _toneForStatus(status)),
+                          _Pill(label: 'Type: ${prettyLabel(type)}'),
+                          _Pill(label: 'Status: ${prettyLabel(status)}', tone: _toneForStatus(status)),
                           if (preferredDateStr != null) _Pill(label: 'Preferred: $preferredDateStr'),
                           if ((r['preferredTime'] ?? '').toString().trim().isNotEmpty)
                             _Pill(label: 'Time: ${r['preferredTime']}'),
@@ -396,7 +397,7 @@ class _UserRequestDetailsPageState extends State<UserRequestDetailsPage> {
                                     ),
                                     const SizedBox(height: 8),
                                     const Text(
-                                      'Tip: Time is a text field because backend expects “10:00 AM” format.',
+                                      'Enter the time like 10:00 AM.',
                                       style: TextStyle(color: Colors.black54, fontSize: 12),
                                     ),
                                   ],
@@ -466,12 +467,10 @@ class _UserRequestDetailsPageState extends State<UserRequestDetailsPage> {
     if (v == null) return null;
     final dt = DateTime.tryParse(v.toString());
     if (dt == null) return v.toString();
-    final local = dt.toLocal();
-    return '${local.day}/${local.month}/${local.year}';
+    return prettyDate(dt);
   }
 
-  static String _fmt(DateTime d) =>
-      '${d.day}/${d.month}/${d.year} ${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+  static String _fmt(DateTime d) => prettyDateTime(d);
 
   static Color _toneForStatus(String s) {
     final v = s.toLowerCase();

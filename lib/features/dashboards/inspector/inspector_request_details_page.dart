@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../shared/app_shell.dart';
+import '../../shared/utils/display_format.dart';
 import '../../shared/utils/responsive.dart';
 import '../../../services/service_locator.dart';
 
@@ -118,6 +119,13 @@ class _InspectorRequestDetailsPageState extends State<InspectorRequestDetailsPag
               final status = (r['status'] ?? 'pending').toString();
               final type = (r['requestType'] ?? r['type'] ?? 'Inspection').toString();
               final isRejected = _isRejectedRow(r);
+              // Submitted and waiting for the admin: the inspector can still edit it.
+              final isAwaitingApproval = _inspectionStatusOf(r) == 'pending_admin_approval';
+              final startLabel = isRejected
+                  ? 'Redo Inspection'
+                  : (isAwaitingApproval ? 'Edit Inspection' : 'Start Inspection');
+              final startPath = '/dashboard/inspector/requests/${widget.requestId}/start'
+                  '${isAwaitingApproval ? "?edit=1" : ""}';
               final rejectionReason = _rejectionReasonOf(r);
 
               final user = (r['userId'] is Map) ? Map<String, dynamic>.from(r['userId']) : <String, dynamic>{};
@@ -211,7 +219,7 @@ class _InspectorRequestDetailsPageState extends State<InspectorRequestDetailsPag
                       backgroundColor: Colors.red.withOpacity(0.15),
                       side: BorderSide(color: Colors.red.withOpacity(0.45)),
                     )
-                  : Chip(label: Text(status));
+                  : Chip(label: Text(prettyLabel(status)));
 
               return ListView(
                 padding: const EdgeInsets.fromLTRB(18, 18, 18, 28),
@@ -222,7 +230,7 @@ class _InspectorRequestDetailsPageState extends State<InspectorRequestDetailsPag
                       children: [
                         Expanded(
                           child: Text(
-                            '$requestId • $type',
+                            '$requestId • ${prettyLabel(type)}',
                             style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w900),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -238,7 +246,7 @@ class _InspectorRequestDetailsPageState extends State<InspectorRequestDetailsPag
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '$requestId • $type',
+                          '$requestId • ${prettyLabel(type)}',
                           style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w900),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
@@ -352,10 +360,8 @@ class _InspectorRequestDetailsPageState extends State<InspectorRequestDetailsPag
                                     style: isRejected
                                         ? FilledButton.styleFrom(backgroundColor: Colors.red.shade700)
                                         : null,
-                                    onPressed: () => context.go(
-                                      '/dashboard/inspector/requests/${widget.requestId}/start',
-                                    ),
-                                    child: Text(isRejected ? 'Redo Inspection' : 'Start Inspection'),
+                                    onPressed: () => context.go(startPath),
+                                    child: Text(startLabel),
                                   ),
                                 ),
                               ],
@@ -369,10 +375,8 @@ class _InspectorRequestDetailsPageState extends State<InspectorRequestDetailsPag
                                     style: isRejected
                                         ? FilledButton.styleFrom(backgroundColor: Colors.red.shade700)
                                         : null,
-                                    onPressed: () => context.go(
-                                      '/dashboard/inspector/requests/${widget.requestId}/start',
-                                    ),
-                                    child: Text(isRejected ? 'Redo Inspection' : 'Start Inspection'),
+                                    onPressed: () => context.go(startPath),
+                                    child: Text(startLabel),
                                   ),
                                 ),
                                 const SizedBox(height: 10),
@@ -428,8 +432,7 @@ class _InspectorRequestDetailsPageState extends State<InspectorRequestDetailsPag
     );
   }
 
-  static String _fmt(DateTime d) =>
-      '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
+  static String _fmt(DateTime d) => prettyDate(d);
 }
 
 /// Distinct red/warning banner shown when the admin has rejected the

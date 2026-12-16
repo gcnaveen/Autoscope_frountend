@@ -1373,7 +1373,9 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../shared/app_shell.dart';
+import '../../shared/utils/display_format.dart';
 import '../../shared/widgets/pagination_bar.dart';
+import '../../shared/widgets/sort_menu.dart';
 import '../../../services/service_locator.dart';
 import '../../shared/top_snackbar.dart';
 
@@ -1389,6 +1391,14 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
   final _scrollCtrl = ScrollController();
 
   List<UserRequestRow> _items = [];
+  int _sort = 0;
+
+  static final List<SortOption<UserRequestRow>> _sortOptions = [
+    SortOption('Newest first', (a, b) => compareDates(a.createdAt, b.createdAt, newestFirst: true)),
+    SortOption('Oldest first', (a, b) => compareDates(a.createdAt, b.createdAt)),
+    SortOption('Status', (a, b) => compareText(a.status, b.status)),
+    SortOption('Car (A–Z)', (a, b) => compareText('${a.make} ${a.model}', '${b.make} ${b.model}')),
+  ];
   int _page = 1;
   int _totalPages = 1;
   int _totalItems = 0;
@@ -1548,7 +1558,7 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
     final isMobile = w < 900;
 
     final q = _searchCtrl.text.trim().toLowerCase();
-    final filtered = q.isEmpty
+    final filtered = sortedBy(q.isEmpty
         ? _items
         : _items.where((r) {
             final s = [
@@ -1557,7 +1567,7 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
               r.inspectionId ?? '',
             ].join(' ').toLowerCase();
             return s.contains(q);
-          }).toList();
+          }), _sortOptions[_sort]);
 
     final active = filtered.where((r) => r.isActive).toList();
     final history = filtered.where((r) => !r.isActive).toList();
@@ -1630,6 +1640,15 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
                               ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: SortMenu(
+                              options: _sortOptions,
+                              selected: _sort,
+                              onSelected: (i) => setState(() => _sort = i),
                             ),
                           ),
                           const SizedBox(height: 12),
@@ -1897,11 +1916,23 @@ class _UserRequestCard extends StatelessWidget {
 
     final title = [
       if (r.requestId.isNotEmpty) r.requestId,
-      r.requestType,
+      prettyLabel(r.requestType),
     ].join(' • ');
 
+    final chip = Chip(
+      label: Text(prettyLabel(r.status)),
+      backgroundColor: chipBg,
+      side: BorderSide(color: chipBorder),
+    );
+    final Widget action = (r.isCompleted && !r.canViewReport)
+        ? _ReportGatedNote(rejected: r.isRejected)
+        : FilledButton.tonal(
+            onPressed: onView,
+            child: Text(buttonText), // ✅ NOT const
+          );
+
     final carLine = '${r.make} ${r.model}${r.year == null ? '' : ' (${r.year})'}';
-    final sub = '${r.city} • ${r.licensePlate} • ${_fmtDate(r.createdAt)}';
+    final sub = joinParts([r.city, r.licensePlate, prettyDate(r.createdAt)]);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -1922,22 +1953,22 @@ class _UserRequestCard extends StatelessWidget {
                 title: Text(title, style: const TextStyle(fontWeight: FontWeight.w900)),
                 subtitle: Text('$carLine\n$sub'),
                 isThreeLine: true,
-                trailing: Chip(
-                  label: Text(r.status),
-                  backgroundColor: chipBg,
-                  side: BorderSide(color: chipBorder),
-                ),
+                // On phones the chip moves down next to the button, so it
+                // doesn't squeeze the request number.
+                trailing: compact ? null : chip,
               ),
               const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: (r.isCompleted && !r.canViewReport)
-                    ? _ReportGatedNote(rejected: r.isRejected)
-                    : FilledButton.tonal(
-                        onPressed: onView,
-                        child: Text(buttonText), // ✅ NOT const
-                      ),
-              ),
+              if (compact)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Flexible(child: action),
+                    const SizedBox(width: 8),
+                    chip,
+                  ],
+                )
+              else
+                Align(alignment: Alignment.centerLeft, child: action),
             ],
           ),
         ),
@@ -1945,7 +1976,6 @@ class _UserRequestCard extends StatelessWidget {
     );
   }
 
-  static String _fmtDate(DateTime d) => '${d.day}/${d.month}/${d.year}';
 }
 
 /// Inline note shown instead of the "View Report" button when the

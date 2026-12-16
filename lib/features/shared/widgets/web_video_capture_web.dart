@@ -3,6 +3,8 @@
 import 'dart:html' as html;
 
 import 'dart:async';
+import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui_web' as ui;
@@ -27,6 +29,20 @@ Future<CapturedVideoBytes?> captureVideoBytesViaPopup(
   bool includeAudio = true,
   int maxSeconds = 60,
 }) async {
+  // Phones and tablets record with the device's own camera app (its zoom and
+  // lenses work there). Must run straight from a tap, before any `await`.
+  if (isTouchDevice) {
+    final file = await pickFromDeviceCamera('video/*');
+    if (file == null) return null;
+    final ct = normalizeContentType(file.type);
+    final safeCt = ct.isEmpty ? 'video/mp4' : ct;
+    final ext = safeCt.contains('quicktime') ? 'mov' : (safeCt.contains('webm') ? 'webm' : 'mp4');
+    return CapturedVideoBytes(
+      bytes: await readBlobBytes(file),
+      fileName: 'video_${DateTime.now().millisecondsSinceEpoch}.$ext',
+      contentType: safeCt,
+    );
+  }
   return showDialog<CapturedVideoBytes?>(
     context: context,
     barrierDismissible: false,
@@ -79,6 +95,14 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
 
   // review play/pause
   bool _playing = false;
+
+  // Zoom: the camera's own zoom when it has one (most phones), otherwise the
+  // picture is cropped — on screen with CSS, in the file via a canvas.
+  double _zoom = 1.0;
+  double _hwMaxZoom = 1.0;
+  bool get _hwZoom => _hwMaxZoom > 1.0;
+  static const double _kMaxZoom = 4.0;
+  Timer? _zoomTimer;
 
   late final String _liveViewType;
   late final String _playViewType;
@@ -145,8 +169,15 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
 
       _playbackVideo = play;
 
+      // Clip box, so the zoomed (scaled) preview stays inside it.
+      final liveBox = html.DivElement()
+        ..style.width = '100%'
+        ..style.height = '100%'
+        ..style.overflow = 'hidden'
+        ..append(live);
+
       // Register factories once (kept mounted)
-      ui.platformViewRegistry.registerViewFactory(_liveViewType, (int viewId) => live);
+      ui.platformViewRegistry.registerViewFactory(_liveViewType, (int viewId) => liveBox);
       ui.platformViewRegistry.registerViewFactory(_playViewType, (int viewId) => play);
 
       // ✅ BALANCED constraints for smoother recording preview
@@ -174,6 +205,7 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
 
       _stream = stream;
       live.srcObject = stream;
+      _readHardwareZoom();
 
       try {
         // ignore: discarded_futures
@@ -187,6 +219,71 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
       if (!mounted) return;
       setState(() => _error = '$e');
     }
+  }
+
+  void _readHardwareZoom() {
+    _hwMaxZoom = 1.0;
+    try {
+      final track = _stream!.getVideoTracks().first as JSObject;
+      final caps = track.callMethod<JSObject?>('getCapabilities'.toJS);
+      final zoom = caps?.getProperty<JSAny?>('zoom'.toJS);
+      if (zoom != null && zoom.isA<JSObject>()) {
+        final max = (zoom as JSObject).getProperty<JSNumber?>('max'.toJS)?.toDartDouble;
+        if (max != null && max > 1) _hwMaxZoom = max;
+      }
+    } catch (_) {}
+  }
+
+  double get _maxZoom => _hwZoom ? math.min(_kMaxZoom, _hwMaxZoom) : _kMaxZoom;
+
+  void _setZoom(double z) {
+    final zoom = z.clamp(1.0, _maxZoom).toDouble();
+    setState(() => _zoom = zoom);
+    if (_hwZoom) {
+      try {
+        (_stream!.getVideoTracks().first as JSObject)
+            .callMethod<JSPromise<JSAny?>>(
+              'applyConstraints'.toJS,
+              {
+                'advanced': [
+                  {'zoom': zoom},
+                ],
+              }.jsify(),
+            )
+            .toDart
+            .ignore();
+      } catch (_) {}
+    } else {
+      _liveVideo?.style.transform = 'scale($zoom)';
+    }
+  }
+
+  /// Without camera zoom, records a canvas that copies the centre of the
+  /// camera picture at the current zoom, so the file matches the preview.
+  html.MediaStream _croppedStream() {
+    final live = _liveVideo!;
+    final w = live.videoWidth > 0 ? live.videoWidth : 1280;
+    final h = live.videoHeight > 0 ? live.videoHeight : 720;
+    final canvas = html.CanvasElement(width: w, height: h);
+    final ctx = canvas.context2D;
+    void draw() {
+      final cw = w / _zoom, ch = h / _zoom;
+      ctx.drawImageScaledFromSource(live, (w - cw) / 2, (h - ch) / 2, cw, ch, 0, 0, w, h);
+    }
+
+    draw();
+    _zoomTimer?.cancel();
+    _zoomTimer = Timer.periodic(const Duration(milliseconds: 40), (_) => draw());
+    final out = canvas.captureStream(25);
+    for (final a in _stream!.getAudioTracks()) {
+      out.addTrack(a);
+    }
+    return out;
+  }
+
+  void _stopCropping() {
+    _zoomTimer?.cancel();
+    _zoomTimer = null;
   }
 
   String _pickMimeType() {
@@ -247,7 +344,7 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
       };
       if (mime.isNotEmpty) options['mimeType'] = mime;
 
-      final rec = html.MediaRecorder(_stream!, options);
+      final rec = html.MediaRecorder(_hwZoom ? _stream! : _croppedStream(), options);
       _recorder = rec;
 
       rec.addEventListener('dataavailable', (html.Event e) {
@@ -263,6 +360,7 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
             : (mime.isNotEmpty ? mime : 'video/webm');
 
         final blob = html.Blob(_chunks, usedType);
+        _stopCropping();
 
         if (!mounted) return;
         setState(() {
@@ -427,6 +525,7 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
 
   Future<void> _stopStream() async {
     _stopTimer();
+    _stopCropping();
     _clearPlayback();
 
     try {
@@ -481,6 +580,38 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
     final m = (s ~/ 60).toString().padLeft(2, '0');
     final ss = (s % 60).toString().padLeft(2, '0');
     return '$m:$ss';
+  }
+
+  Widget _zoomChips() {
+    Widget chip(double z) {
+      final active = (_zoom - z).abs() < 0.05;
+      return GestureDetector(
+        onTap: () => _setZoom(z),
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 4),
+          width: 44,
+          height: 44,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.white.withOpacity(0.15)),
+          child: Text(
+            '${z.toStringAsFixed(0)}×',
+            style: TextStyle(
+              color: active ? Colors.amber : Colors.white,
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final z in const [1.0, 2.0, 4.0])
+          if (z <= _maxZoom + 0.01) chip(z),
+      ],
+    );
   }
 
   Widget _pill(String text) {
@@ -617,7 +748,7 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
               // timer + status
               Positioned(
                 left: 16,
-                bottom: 120,
+                bottom: isReview ? 120 : 180,
                 child: SafeArea(
                   top: false,
                   child: ValueListenableBuilder<int>(
@@ -686,7 +817,12 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
                               ),
                             ],
                           )
-                        : Center(
+                        : Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_ready) _zoomChips(),
+                              const SizedBox(height: 14),
+                              Center(
                             child: GestureDetector(
                               onTap: (!_ready || _busy)
                                   ? null
@@ -711,6 +847,8 @@ class _WebVideoRecorderDialogState extends State<_WebVideoRecorderDialog> {
                                 ),
                               ),
                             ),
+                          ),
+                            ],
                           ),
                   ),
                 ),

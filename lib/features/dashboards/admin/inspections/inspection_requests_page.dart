@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../shared/app_shell.dart';
+import '../../../shared/utils/display_format.dart';
 import '../../../shared/utils/request_status.dart';
 import '../../../shared/widgets/pagination_bar.dart';
+import '../../../shared/widgets/sort_menu.dart';
 import '../../../shared/widgets/status_tabs.dart';
 import '../../../../services/service_locator.dart';
 import '../../../shared/top_snackbar.dart';
@@ -23,6 +25,17 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
   List<_RequestRow> _items = [];
   String? _tab; // status shown, null = All
   int _page = 1;
+  int _sort = 0;
+
+  static final List<SortOption<_RequestRow>> _sortOptions = [
+    SortOption('Newest first', (a, b) => compareDates(a.createdAt, b.createdAt, newestFirst: true)),
+    SortOption('Oldest first', (a, b) => compareDates(a.createdAt, b.createdAt)),
+    SortOption('Preferred date (soonest)', (a, b) => compareDates(a.preferredDate, b.preferredDate)),
+    SortOption('Recently updated', (a, b) => compareDates(a.updatedAt, b.updatedAt, newestFirst: true)),
+    SortOption('Customer (A–Z)', (a, b) => compareText(a.customerName ?? '', b.customerName ?? '')),
+    SortOption('Inspector (A–Z)', (a, b) => compareText(a.inspectorName ?? '', b.inspectorName ?? '')),
+    SortOption('City (A–Z)', (a, b) => compareText(a.city, b.city)),
+  ];
   static const int _pageSize = 20;
   bool _loading = true;
   String? _error;
@@ -108,7 +121,7 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
     final inTab = tab == null
         ? _items
         : _items.where((r) => normalizeRequestStatus(r.status) == tab).toList();
-    final filtered = q.isEmpty
+    final filtered = sortedBy(q.isEmpty
         ? inTab
         : inTab.where((r) {
             if (matchesReportNumber(q, requestId: r.requestId, inspectionId: r.inspectionId)) return true;
@@ -126,7 +139,7 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
               r.inspectorName ?? '',
             ].join(' ').toLowerCase();
             return hay.contains(q);
-          }).toList();
+          }), _sortOptions[_sort]);
     final totalPages = (filtered.length / _pageSize).ceil().clamp(1, 999999);
     final page = _page.clamp(1, totalPages);
     final visible = filtered.skip((page - 1) * _pageSize).take(_pageSize);
@@ -165,6 +178,18 @@ class _InspectionRequestsPageState extends State<InspectionRequestsPage> {
                       prefixIcon: const Icon(Icons.search),
                       hintText: 'Search by requestId / city / type / customer / vehicle / inspector...',
                       border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: SortMenu(
+                      options: _sortOptions,
+                      selected: _sort,
+                      onSelected: (i) => setState(() {
+                        _sort = i;
+                        _page = 1;
+                      }),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -613,7 +638,7 @@ class _RequestCardState extends State<_RequestCard> with TickerProviderStateMixi
                         style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18),
                       ),
                     ),
-                    Chip(label: Text(r.status), backgroundColor: chipBg()),
+                    Chip(label: Text(prettyLabel(r.status)), backgroundColor: chipBg()),
                     const SizedBox(width: 10),
                     SizedBox(
                       height: 36,
@@ -649,7 +674,7 @@ class _RequestCardState extends State<_RequestCard> with TickerProviderStateMixi
                             style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18),
                           ),
                         ),
-                        Chip(label: Text(r.status), backgroundColor: chipBg()),
+                        Chip(label: Text(prettyLabel(r.status)), backgroundColor: chipBg()),
                       ],
                     ),
                     const SizedBox(height: 10),
